@@ -1,10 +1,11 @@
 // ==UserScript==
 // @name         Amazon 物流号与包裹商品金额助手
 // @namespace    https://github.com/eldridgechen/amazonTrack
-// @version      1.2.6
+// @version      1.2.7
 // @description  从 Amazon 物流详情页精确读取运单号，提供本地复核、导出与报单状态工作台。
 // @match        https://www.amazon.com/your-orders/*
 // @match        https://www.amazon.com/gp/css/order-history*
+// @match        https://www.amazon.com/gp/your-account/order-history*
 // @match        https://www.amazon.com/progress-tracker/*
 // @match        https://www.amazon.com/gp/progress-tracker/*
 // @match        https://www.amazon.com/gp/your-account/order-details*
@@ -18,7 +19,7 @@
   const BUTTON_ID = 'amazon-tracking-assistant-button';
   const PANEL_ID = 'amazon-tracking-assistant-panel';
   const STORAGE_KEY = 'amazon-tracking-assistant-submissions-v1';
-  const SCRIPT_VERSION = '1.2.6';
+  const SCRIPT_VERSION = '1.2.7';
   const ORDER_RE = /\b\d{3}-\d{7}-\d{7}\b/g;
 
   const text = value => String(value || '').replace(/\s+/g, ' ').trim();
@@ -141,11 +142,15 @@
   function packageLinks() {
     const seen = new Map();
     for (const card of findOrderCards()) {
-      const fallbackOrder = orderIds(card.innerText)[0] || card.getAttribute('data-order-id') || '';
       for (const link of card.querySelectorAll('a[href]')) {
         if (!isTrackingLink(link)) continue;
+        const owner = link.closest('[data-order-id], .yohtmlc-order-card') || card;
+        const ids = orderIds(owner.getAttribute('data-order-id') || owner.innerText);
+        const fallbackOrder = ids.length === 1 ? ids[0] : '';
         const url = sameOrigin(link.href);
-        if (url && !seen.has(url)) seen.set(url, { url, fallbackOrder });
+        if (!url) continue;
+        if (!seen.has(url)) seen.set(url, { url, fallbackOrder });
+        else if (seen.get(url).fallbackOrder !== fallbackOrder) seen.get(url).fallbackOrder = '';
       }
     }
     // Supports running directly on an individual progress-tracker page.
@@ -373,10 +378,10 @@
     }
     return [...groups.values()];
   }
-  function itemsSummary(items) {
+  function itemsSummary(items, limit = Infinity) {
     const groups = groupItems(items);
-    const visible = groups.slice(0, 4).map(g => `${g.name || t('unknown')} ×${g.uncertain ? '?' : g.quantity}`);
-    if (groups.length > 4) visible.push(`+${groups.length - 4}`);
+    const visible = groups.slice(0, limit).map(g => `${g.name || t('unknown')} ×${g.uncertain ? '?' : g.quantity}`);
+    if (groups.length > limit) visible.push(`+${groups.length - limit}`);
     return visible.join('; ') || t('unknown');
   }
   function reconcileItems(packageProductList, products) {
@@ -518,7 +523,8 @@
     let query = '';
     const render = () => {
       if (!panel.isConnected) { refreshPanel = null; return; }
-      const visible = rows.filter(row => !query || `${row.tracking} ${row.orders.join(' ')} ${itemsSummary(row.items)} ${(row.items || []).map(i => i.name).join(' ')}`.toUpperCase().includes(query));
+      const search = text(query).toUpperCase();
+      const visible = rows.filter(row => !search || `${row.tracking} ${row.orders.join(' ')} ${itemsSummary(row.items)} ${(row.items || []).map(i => i.name).join(' ')}`.toUpperCase().includes(search));
       const selectedRows = () => visible.filter(row => selected.has(row.tracking)).map(row => ({ ...row, submissionState: submissionCode(saved[row.tracking]?.status) }));
       const focusedFilter = !!document.activeElement && panel.querySelector('[data-role="filter"]') === document.activeElement;
       const caret = focusedFilter ? document.activeElement.selectionStart : null;
@@ -535,7 +541,12 @@
       const warning = make('p', t('warning')); warning.style.color = '#8a4b00'; panel.append(warning, make('p', t('groupingHelp')), make('p', t('amountHelp')));
       const controls = make('div'); Object.assign(controls.style, { display: 'flex', gap: '8px', flexWrap: 'wrap', marginBottom: '8px' });
       const filter = make('input'); filter.dataset.role = 'filter'; filter.placeholder = t('filter'); filter.setAttribute('aria-label', t('filter')); filter.value = query;
-      filter.oninput = () => { query = filter.value.toUpperCase(); render(); };
+      filter.oninput = event => {
+        if (event?.isComposing) return;
+        query = filter.value;
+        render();
+      };
+      filter.oncompositionend = () => filter.oninput();
       const copyNumbers = make('button', t('copyNumbers')); copyNumbers.onclick = () => copy(selectedRows().map(row => row.tracking).join('\n'));
       const copyTable = make('button', t('copyTable')); copyTable.onclick = () => copy(tsvContent(selectedRows()));
       const exportCsv = make('button', t('csv')); exportCsv.onclick = () => downloadCsv(selectedRows());
@@ -562,7 +573,7 @@
         const checkbox = make('input'); checkbox.type = 'checkbox'; checkbox.checked = selected.has(row.tracking); checkbox.setAttribute('aria-label', t('selectRow', { tracking: row.tracking }));
         checkbox.onchange = () => { checkbox.checked ? selected.add(row.tracking) : selected.delete(row.tracking); render(); };
         const choice = make('td'); choice.append(checkbox);
-        const itemsCell = make('td', itemsSummary(row.items));
+        const itemsCell = make('td', itemsSummary(row.items, 4));
         if (row.items?.length) {
           const details = make('details'); details.append(make('summary', t('details')));
           for (const item of row.items) details.append(make('div', `${item.name || t('unknown')} ×${item.quantity ?? '?'}${item.price === null ? '' : ' · ' + money(item.price)}`));

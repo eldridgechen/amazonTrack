@@ -9,7 +9,7 @@ const boundary = source.lastIndexOf("  window.addEventListener('languagechange'"
 assert.ok(boundary > 0);
 const context = { localStorage: { getItem: () => null }, navigator: { languages: ['zh-CN'] } };
 vm.createContext(context);
-vm.runInContext(source.slice(0, boundary) + '\n globalThis.api = { itemName, itemQuantity, modelName, reconcileItems, itemDiagnostics, packageItems, orderItems, groupItems, mergePackageRow };\n})();', context);
+vm.runInContext(source.slice(0, boundary) + '\n globalThis.api = { itemName, itemQuantity, modelName, reconcileItems, itemDiagnostics, packageItems, orderItems, groupItems, mergePackageRow, csvContent, tsvContent, packageLinks, showPanel };\n})();', context);
 const { itemName, itemQuantity, modelName, reconcileItems, itemDiagnostics } = context.api;
 const image = (alt, label, title = '') => ({
   getAttribute: key => key === 'alt' ? alt : '',
@@ -75,3 +75,35 @@ const enriched = mergePackageRow(base, { ...base, items: pkg.map(p => ({ ...p, n
 assert.equal(enriched.items.length, 5);
 assert.equal(enriched.items[0].name, 'Apple iPad Air M4');
 console.log('Synthetic split/consolidated package DOM checks passed ($6542, 8 units)');
+
+const test = require('node:test');
+context.URL = URL;
+context.location = new URL('https://www.amazon.com/gp/css/order-history');
+test('nested order cards keep separate fallback orders', () => {
+  const orders = ['100-0000000-0000001', '100-0000000-0000002'];
+  context.document = doc('<div class="a-box-group">' + orders.map((id, i) =>
+    `<div data-order-id="${id}">${id}<a href="/progress-tracker/${i}">Track package</a></div>`).join('') + '</div>');
+  assert.deepEqual(Array.from(context.api.packageLinks(), link => link.fallbackOrder), orders);
+  for (const link of context.document.querySelectorAll('a')) link.href = '/progress-tracker/shared';
+  assert.deepEqual(Array.from(context.api.packageLinks(), link => link.fallbackOrder), ['']);
+});
+const five = { ...base, tracking: 'TBA000000000001', items: ['One','Two','Three','Four','Apple iPad Air 11-inch (M4)'].map(name => ({ name, quantity: 1, price: null })) };
+for (const format of ['csvContent', 'tsvContent']) test(format + ' includes fifth model', () => {
+  assert.match(context.api[format]([five]), /iPad Air M4 ×1/);
+});
+test('filter finds fifth model and preserves typed text', () => {
+  context.document = doc('');
+  context.api.showPanel([five], { visited: 1, errors: [] });
+  const input = context.document.querySelector('[data-role=filter]');
+  assert.match(context.document.querySelector('tbody').textContent, /Four ×1; \+1/);
+  input.value = 'pin';
+  input.oninput({ isComposing: true });
+  assert.equal(input.isConnected, true);
+  input.value = 'iPad Air M4';
+  input.oninput();
+  assert.equal(context.document.querySelectorAll('tbody tr').length, 1);
+  assert.equal(context.document.querySelector('[data-role=filter]').value, input.value);
+});
+test('order history route used by Amazon is supported', () => {
+  assert.ok(source.includes('https://www.amazon.com/gp/your-account/order-history*'));
+});
