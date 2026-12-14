@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Amazon 物流号与包裹商品金额助手
 // @namespace    https://github.com/eldridgechen/amazonTrack
-// @version      1.2.7
+// @version      1.2.8
 // @description  从 Amazon 物流详情页精确读取运单号，提供本地复核、导出与报单状态工作台。
 // @match        https://www.amazon.com/your-orders/*
 // @match        https://www.amazon.com/gp/css/order-history*
@@ -19,7 +19,7 @@
   const BUTTON_ID = 'amazon-tracking-assistant-button';
   const PANEL_ID = 'amazon-tracking-assistant-panel';
   const STORAGE_KEY = 'amazon-tracking-assistant-submissions-v1';
-  const SCRIPT_VERSION = '1.2.7';
+  const SCRIPT_VERSION = '1.2.8';
   const ORDER_RE = /\b\d{3}-\d{7}-\d{7}\b/g;
 
   const text = value => String(value || '').replace(/\s+/g, ' ').trim();
@@ -131,7 +131,11 @@
   function isTrackingLink(link) {
     const href = link.href || '';
     const label = `${link.innerText || ''} ${link.getAttribute('aria-label') || ''}`;
-    return /track_package|progress-tracker|tracking|track/i.test(`${href} ${label}`);
+    const path = absoluteUrl(href)?.pathname || '';
+    if (/\/(?:dp|gp\/product)\//i.test(path)) return false;
+    return /progress-tracker|track_package|\/track(?:ing)?(?:[/?_-]|$)/i.test(path) ||
+      /^(?:track (?:your )?(?:package|shipment|order)|追踪包裹|追蹤包裹)$/i.test(text(label)) ||
+      /^track (?:your )?(?:package|shipment|order)$/i.test(text(link.innerText));
   }
 
   function findOrderCards() {
@@ -310,11 +314,21 @@
         const titles = [...row.querySelectorAll(PRODUCT_LINK)].filter(a => asinFromElement(a) === asin)
           .map(a => validItemName(a.textContent)).filter(Boolean);
         const name = titles[0] || itemName(image, row);
-        const prices = [...value.matchAll(/(?:US\$|USD\s*\$?|\$)\s*([\d,]+\.\d{2})(?!\d)/g)];
+        // Count the screen reader and visual copies only once within a single price widget.
+        const widgets = row.querySelectorAll('.a-price');
+        let priceText = value;
+        if (widgets.length === 1) {
+          const widget = widgets[0];
+          const spoken = text(widget.querySelector('.a-offscreen')?.textContent);
+          const visual = text(widget.querySelector('[aria-hidden="true"]')?.textContent);
+          if (spoken && spoken === visual) priceText = value.replace(text(widget.textContent), () => spoken);
+        }
+        const prices = [...priceText.matchAll(/(?:US\$|USD\s*\$?|\$)\s*([\d,]+\.\d{2})(?!\d)/g)];
         if (!name || prices.length !== 1) continue;
         if (seen.has(row)) break;
         seen.add(row);
-        let quantity = itemQuantity(row) ?? thumbnailQuantity(link, link.parentElement);
+        const badge = row.querySelector('.od-item-view-qty');
+        let quantity = badge ? Number(text(badge.textContent)) : itemQuantity(row) ?? thumbnailQuantity(link, link.parentElement);
         // Quantity may be beside the anchor, in the image-only column. Do not inspect
         // number spans from the text/price column or infer quantity from the order total.
         for (let column = link.parentElement; quantity === null && column && column !== row; column = column.parentElement) {
@@ -334,6 +348,8 @@
   function modelName(value) {
     const original = text(value).normalize('NFKC');
     if (!original) return '';
+    const device = original.match(/^(?:Amazon )?(Echo Dot(?: Max)?|Echo Show \d+|Fire TV Stick (?:HD|4K(?: Select| Max)?)|Roku Streaming Stick (?:HD|4K))(?=,|$| \(newest model\)| \(\d+(?:st|nd|rd|th) gen\)| with Voice Remote)/i);
+    if (device) return [device[1], original.match(/\((\d+(?:st|nd|rd|th) gen)\)/i)?.[1]].filter(Boolean).join(' ');
     // Recognize device titles conservatively; accessories mentioning a device keep their names.
     if (!/^(?:(?:Apple\s+)?(?:\d{4}\s+)?(?:iPad|iPhone|MacBook|Mac\s+mini)|Samsung\s+Galaxy|Google\s+Pixel|Microsoft\s+Surface|Nintendo\s+Switch|Sony\s+PlayStation)\b/i.test(original)) {
       const concise = text(original.split(/[:：|]/)[0]);
@@ -411,17 +427,23 @@
     if (!sameOrigin(response.url || url) || /(?:signin|captcha)/i.test(response.url || '')) throw new Error(t('failed'));
     return new DOMParser().parseFromString(await response.text(), 'text/html');
   }
-  async function resolveAmount(doc) {
+  async function resolveAmount(doc, orderCache = new Map()) {
     const packages = packageItems(doc), products = [];
     const orderDiagnostics = [];
     let failed = false;
     for (const [id, url] of packageOrderLinks(doc)) {
       try {
-        const orderDoc = await fetchDocument(url), parsed = orderItems(orderDoc, id);
+        if (!orderCache.has(id)) {
+          const orderDoc = await fetchDocument(url);
+          const parsed = orderItems(orderDoc, id);
+          const productImageLinks = [...orderDoc.querySelectorAll(PRODUCT_LINK)].filter(a => a.querySelector('img')).length;
+          orderCache.set(id, { parsed, productImageLinks });
+        }
+        const { parsed, productImageLinks } = orderCache.get(id);
         products.push(...parsed);
         orderDiagnostics.push({ itemCount: parsed.length, items: parsed.map(p => ({
           hasName: !!p.name, quantity: p.quantity, hasPrice: Number.isFinite(p.price)
-        })), productImageLinks: [...orderDoc.querySelectorAll(PRODUCT_LINK)].filter(a => a.querySelector('img')).length });
+        })), productImageLinks });
       } catch (_) { failed = true; orderDiagnostics.push({ failed: true }); }
     }
     const result = reconcileItems(packages, products);
@@ -477,6 +499,7 @@
     extractionState = 'extracting'; updateButton();
     const links = packageLinks();
     const byTracking = new Map();
+    const orderCache = new Map();
     let visited = 0;
     let missingTrackingField = 0;
     const errors = [];
@@ -489,7 +512,7 @@
         const tracking = trackingFromDeliveryCard(doc);
         if (!tracking) { missingTrackingField += 1; continue; }
         const orderResult = packageOrders(doc, link.fallbackOrder);
-        const value = await resolveAmount(doc, orderResult.ids);
+        const value = await resolveAmount(doc, orderCache);
         diagnostics[diagnostics.length - 1].orders = value.orderDiagnostics;
         byTracking.set(tracking, mergePackageRow(byTracking.get(tracking), {
           tracking, orders: orderResult.ids, orderConfidence: orderResult.confidence, ...value

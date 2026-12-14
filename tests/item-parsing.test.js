@@ -77,6 +77,23 @@ assert.equal(enriched.items[0].name, 'Apple iPad Air M4');
 console.log('Synthetic split/consolidated package DOM checks passed ($6542, 8 units)');
 
 const test = require('node:test');
+test('one Amazon price with accessibility and display copies', () => {
+  const markup = purchaseRow(0, 1, '49.99')
+    .replace('</a>', '</a><div class="od-item-view-qty"><span>4</span></div>')
+    .replace('<span>$49.99</span>', '<span class="a-price a-text-price"><span class="a-offscreen">$49.99</span><span aria-hidden="true">$49.99</span></span>');
+  const parse = html => orderItems(order(html), 'demo');
+  assert.equal(reconcileItems([{ asin: ids[0], quantity: 4 }], parse(markup)).amount, 199.96);
+  assert.equal(parse(markup.replace('$49.99', '$39.99')).length, 0);
+  assert.equal(parse(markup.replace('Sold by', '$9.99 Sold by')).length, 0);
+});
+test('product title with Sleep Tracking is not a package', () => {
+  context.document = doc('<div class="a-box-group"><a href="/dp/B000000001">Watch with Sleep Tracking</a></div>');
+  assert.equal(context.api.packageLinks().length, 0);
+});
+test('short device names preserve model variants', () => {
+  assert.equal(modelName('Amazon Echo Dot (5th gen), Vibrant sounding speaker'), 'Echo Dot 5th gen');
+  assert.equal(modelName('Amazon Fire TV Stick 4K Select, start streaming'), 'Fire TV Stick 4K Select');
+});
 context.URL = URL;
 context.location = new URL('https://www.amazon.com/gp/css/order-history');
 test('nested order cards keep separate fallback orders', () => {
