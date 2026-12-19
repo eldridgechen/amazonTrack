@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Amazon 物流号与包裹商品金额助手
 // @namespace    https://github.com/eldridgechen/amazonTrack
-// @version      1.2.8
+// @version      1.2.9
 // @description  从 Amazon 物流详情页精确读取运单号，提供本地复核、导出与报单状态工作台。
 // @match        https://www.amazon.com/your-orders/*
 // @match        https://www.amazon.com/gp/css/order-history*
@@ -19,7 +19,7 @@
   const BUTTON_ID = 'amazon-tracking-assistant-button';
   const PANEL_ID = 'amazon-tracking-assistant-panel';
   const STORAGE_KEY = 'amazon-tracking-assistant-submissions-v1';
-  const SCRIPT_VERSION = '1.2.8';
+  const SCRIPT_VERSION = '1.2.9';
   const ORDER_RE = /\b\d{3}-\d{7}-\d{7}\b/g;
 
   const text = value => String(value || '').replace(/\s+/g, ' ').trim();
@@ -31,7 +31,7 @@
     en: {
       extract: 'Extract packages & amounts', extracting: 'Reading package pages…', again: 'Extract again',
       title: 'Amazon Package Workbench', close: 'Close', language: 'Language', system: 'System language',
-      overview: 'Read {visited} package pages; found {count} tracking numbers; {errors} errors.',
+      overview: 'Read {visited} of {total} candidate package pages; found {count} tracking numbers; {errors} errors.',
       warning: 'Tracking numbers come only from .pt-delivery-card-trackingId. Review means fallback order association. Submitted (local) is not a platform receipt.',
       amountHelp: 'Package item total = confirmed item unit prices × package quantities (USD); excludes tax, shipping and order-level adjustments. Missing prices or ambiguous matches remain unidentified.',
       groupingHelp: 'Items are grouped by model, ignoring recognized colors and storage sizes. Expand to review original names and quantities. Unknown models keep their original names.',
@@ -47,7 +47,7 @@
     'zh-CN': {
       extract: '提取物流号及商品金额', extracting: '正在读取物流页…', again: '重新提取物流号',
       title: 'Amazon 物流工作台', close: '关闭', language: '语言', system: '跟随系统',
-      overview: '已读取 {visited} 个物流页面，识别 {count} 个单号；异常 {errors} 个。',
+      overview: '候选物流页 {total} 个，成功读取 {visited} 个，识别 {count} 个单号；异常 {errors} 个。',
       warning: '仅从 .pt-delivery-card-trackingId 读取单号。“待复核”表示订单卡回退关联；“已报单（本地）”不是平台成功回执。',
       amountHelp: '运单商品总额＝已确认商品单价 × 本包裹数量（USD）；不含税费、运费及订单级调整。缺价或匹配不唯一时显示待识别。',
       groupingHelp: '物品按型号合并，忽略已识别的颜色和容量；展开可复核原始名称及数量。无法识别型号时保留原名。',
@@ -63,7 +63,7 @@
     'zh-TW': {
       extract: '擷取物流號及商品金額', extracting: '正在讀取物流頁…', again: '重新擷取物流號',
       title: 'Amazon 物流工作台', close: '關閉', language: '語言', system: '跟隨系統',
-      overview: '已讀取 {visited} 個物流頁面，識別 {count} 個單號；異常 {errors} 個。',
+      overview: '候選物流頁 {total} 個，成功讀取 {visited} 個，識別 {count} 個單號；異常 {errors} 個。',
       warning: '僅從 .pt-delivery-card-trackingId 讀取單號。「待複核」表示訂單卡回退關聯；「已報單（本機）」不是平台成功回執。',
       amountHelp: '運單商品總額＝已確認商品單價 × 本包裹數量（USD）；不含稅費、運費及訂單級調整。缺價或配對不唯一時顯示待識別。',
       groupingHelp: '物品按型號合併，忽略已識別的顏色和容量；展開可複核原始名稱及數量。無法識別型號時保留原名。',
@@ -161,7 +161,8 @@
     if (!seen.size && /progress-tracker/i.test(location.pathname)) {
       seen.set(location.href, { url: location.href, fallbackOrder: '' });
     }
-    return [...seen.values()].slice(0, 80);
+    // All loaded links are processed serially by runExtraction. Do not truncate the list.
+    return [...seen.values()];
   }
 
   function packageOrderLinks(doc) {
@@ -560,7 +561,7 @@
       languages.onchange = () => setLanguage(languages.value); languageLabel.append(languages);
       const close = make('button', t('close')); close.onclick = () => { refreshPanel = null; panel.remove(); };
       header.append(make('strong', `${t('title')} ${SCRIPT_VERSION}`), languageLabel, close); panel.append(header);
-      panel.append(make('p', t('overview', { visited: summary.visited, count: rows.length, errors: summary.errors.length })));
+      panel.append(make('p', t('overview', { total: summary.candidateLinks, visited: summary.visited, count: rows.length, errors: summary.errors.length })));
       const warning = make('p', t('warning')); warning.style.color = '#8a4b00'; panel.append(warning, make('p', t('groupingHelp')), make('p', t('amountHelp')));
       const controls = make('div'); Object.assign(controls.style, { display: 'flex', gap: '8px', flexWrap: 'wrap', marginBottom: '8px' });
       const filter = make('input'); filter.dataset.role = 'filter'; filter.placeholder = t('filter'); filter.setAttribute('aria-label', t('filter')); filter.value = query;

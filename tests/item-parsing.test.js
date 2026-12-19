@@ -9,7 +9,7 @@ const boundary = source.lastIndexOf("  window.addEventListener('languagechange'"
 assert.ok(boundary > 0);
 const context = { localStorage: { getItem: () => null }, navigator: { languages: ['zh-CN'] } };
 vm.createContext(context);
-vm.runInContext(source.slice(0, boundary) + '\n globalThis.api = { itemName, itemQuantity, modelName, reconcileItems, itemDiagnostics, packageItems, orderItems, groupItems, mergePackageRow, csvContent, tsvContent, packageLinks, showPanel };\n})();', context);
+vm.runInContext(source.slice(0, boundary) + '\n globalThis.api = { itemName, itemQuantity, modelName, reconcileItems, itemDiagnostics, packageItems, orderItems, groupItems, mergePackageRow, csvContent, tsvContent, packageLinks, showPanel, runExtraction };\n})();', context);
 const { itemName, itemQuantity, modelName, reconcileItems, itemDiagnostics } = context.api;
 const image = (alt, label, title = '') => ({
   getAttribute: key => key === 'alt' ? alt : '',
@@ -110,7 +110,7 @@ for (const format of ['csvContent', 'tsvContent']) test(format + ' includes fift
 });
 test('filter finds fifth model and preserves typed text', () => {
   context.document = doc('');
-  context.api.showPanel([five], { visited: 1, errors: [] });
+  context.api.showPanel([five], { candidateLinks: 1, visited: 1, errors: [] });
   const input = context.document.querySelector('[data-role=filter]');
   assert.match(context.document.querySelector('tbody').textContent, /Four ×1; \+1/);
   input.value = 'pin';
@@ -123,4 +123,44 @@ test('filter finds fifth model and preserves typed text', () => {
 });
 test('order history route used by Amazon is supported', () => {
   assert.ok(source.includes('https://www.amazon.com/gp/your-account/order-history*'));
+});
+
+test('extracts all loaded package links beyond 80, deduplicates and continues after a read error', async () => {
+  const count = 86;
+  const trackingNumber = i => `TBA${String(i).padStart(12, '0')}`;
+  const packageLink = i => `<a href="/progress-tracker/${i}">Track package</a>`;
+  const cards = Array.from({ length: count }, (_, i) =>
+    `<article data-order-id="100-0000000-${String(i + 1).padStart(7, '0')}">${packageLink(i + 1)}</article>`);
+  context.document = doc('<button id="amazon-tracking-assistant-button"></button>' +
+    cards.join('') + `<article data-order-id="100-0000000-0000001">${packageLink(1)}</article>`);
+  context.DOMParser = class {
+    parseFromString(html) { return doc(html); }
+  };
+  const requests = [];
+  let active = 0, maxActive = 0;
+  context.fetch = async url => {
+    const { pathname } = new URL(url);
+    const n = Number(pathname.split('/').at(-1));
+    requests.push(n);
+    active += 1;
+    maxActive = Math.max(maxActive, active);
+    await Promise.resolve();
+    active -= 1;
+    return {
+      url, ok: n !== 82, status: n === 82 ? 503 : 200,
+      text: async () => `<div class="pt-delivery-card-trackingId">${trackingNumber(n)}</div>`
+    };
+  };
+  await context.api.runExtraction();
+  assert.equal(requests.length, count, 'must attempt every unique loaded link, including the tail');
+  assert.deepEqual(requests, Array.from({ length: count }, (_, i) => i + 1));
+  assert.equal(maxActive, 1, 'keep requests sequential');
+  const rows = [...context.document.querySelectorAll('tbody tr')];
+  assert.equal(rows.length, count - 1);
+  assert.match(rows[80].textContent, new RegExp(trackingNumber(81)));
+  assert.match(rows.at(-1).textContent, new RegExp(trackingNumber(86)));
+  const summary = context.document.getElementById('amazon-tracking-assistant-panel').textContent;
+  assert.match(summary, /候选物流页 86 个，成功读取 85 个，识别 85 个单号；异常 1 个/);
+  assert.match(summary, /HTTP 503/);
+  assert.equal(context.document.getElementById('amazon-tracking-assistant-button').disabled, false);
 });
