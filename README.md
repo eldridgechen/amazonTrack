@@ -1,5 +1,13 @@
 # Amazon Tracking Assistant
 
+## MOD 对账助手 1.2.0
+
+[安装或更新独立油猴脚本](https://raw.githubusercontent.com/eldridgechen/amazonTrack/main/mod-reconcile.user.js) · [使用说明](docs/05-MOD对账助手.md)
+
+支持隔离浏览器中的 Amazon 文件合并、MOD 收货核对和按实际 GROUP 核价。未绑定 Commit 的收货行可按同一 Deal 的同期报价复核，疑似扣减 1% 单独标记。原订单整理脚本可以继续独立使用。
+
+升级时保留同名脚本及本地缓存。请勿把导出的订单、物流和核价 JSON 提交到仓库。
+
 ### 1.2.8 订单单价与物流链接修复
 
 同一价格组件内的无障碍文本与可视文本完全一致时只计一次，冲突时保留待识别。优先读取订单数量徽标。排除商品标题含 Sleep Tracking 的商品链接，缩短 Echo、Fire TV 和 Roku 常见型号名。同一次提取按订单复用解析结果，重新提取时刷新。金额为商品单价乘包裹数量，未分摊订单优惠。
