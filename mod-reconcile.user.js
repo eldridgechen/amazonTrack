@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MOD 对账助手 · Amazon 多账号
 // @namespace    https://github.com/eldridgechen/amazonTrack/mod
-// @version      1.2.0
+// @version      1.3.0
 // @description  独立采集 Amazon 包裹，离线合并隔离浏览器数据，核对 MaxOutDeals 收货
 // @match        https://www.amazon.com/your-orders/*
 // @match        https://www.amazon.com/gp/css/order-history*
@@ -356,7 +356,7 @@
           const productImageLinks = [...orderDoc.querySelectorAll(PRODUCT_LINK)].filter((a) =>
             a.querySelector('img'),
           ).length;
-          orderCache.set(id, { parsed, productImageLinks });
+          orderCache.set(id, { parsed, productImageLinks, destination: shippingAddress(orderDoc) });
         }
         const { parsed, productImageLinks } = orderCache.get(id);
         products.push(...parsed);
@@ -388,9 +388,116 @@
   const sum = (rows, key) => rows.reduce((a, r) => a + r[key], 0);
   const validAlias = (s) => typeof s === 'string' && /^[\p{L}\p{N}_.-]{1,32}$/u.test(s);
   const keyOf = (p) => [p.source, p.tracking].join('/');
+  // Only compare complete US ship-to fields. Never search the order body for a ZIP or recipient.
+  function addressKey(value) {
+    const s = text(value)
+      .toUpperCase()
+      .replace(/[.,]/g, '')
+      .replace(/\s+(?:UNITED STATES(?: OF AMERICA)?|USA|US)$/, '')
+      .replace(/(\d{5})-\d{4}$/, '$1')
+      .replace(/\bDELAWARE (?=\d{5}$)/, 'DE ')
+      .replace(/\bROAD\b/g, 'RD')
+      .replace(/\bCIRCLE\b/g, 'CIR')
+      .replace(/\bSTREET\b/g, 'ST')
+      .replace(/\bAVENUE\b/g, 'AVE')
+      .replace(/\b(?:APT|SUITE|STE|UNIT)\b\s*#?\s*|#\s*/g, 'UNIT ')
+      .replace(/\bUNIT ([A-Z])[- ](\d+)\b/g, 'UNIT $1$2');
+    return /^\d+[A-Z]? [A-Z0-9 '-]+ [A-Z][A-Z '-]* [A-Z]{2} \d{5}$/.test(s) &&
+      s.length <= 180 &&
+      !/\d{5} .*\d{5}$/.test(s.slice(s.indexOf(' ')))
+      ? s
+      : '';
+  }
+  function shippingAddress(root) {
+    if (!root) return '';
+    const blocks = [
+      ...root.querySelectorAll(
+        '#shippingAddress, #shipping-address, .shipping-address, .ship-to-address, .yohtmlc-recipient, .pt-delivery-card-address, [data-testid="shipping-address"], [data-component="shippingAddress"]',
+      ),
+    ];
+    for (const heading of root.querySelectorAll('h4,h5,h3,.a-text-bold')) {
+      if (
+        !/^(?:Ship to|Shipping address|Delivery address|收货地址|配送地址)[:：]?$/i.test(
+          text(heading.textContent),
+        )
+      )
+        continue;
+      const section = heading.parentElement;
+      if (section?.querySelectorAll('.displayAddressUL').length === 1) blocks.push(section);
+    }
+    const addresses = [];
+    for (const block of unique(blocks).filter(
+      (b) => !blocks.some((other) => other !== b && other.contains(b)),
+    )) {
+      const lists = [...block.querySelectorAll('.displayAddressUL')];
+      for (const row of lists.length ? lists : [block]) {
+        const fields = [
+          ...row.querySelectorAll(
+            '.displayAddressAddressLine1,.displayAddressAddressLine2,.displayAddressCityStateOrRegionPostalCode,.displayAddressCountryName',
+          ),
+        ];
+        const raw = fields.length
+          ? fields.map((f) => text(f.textContent)).join(' ')
+          : row.innerText
+              ?.split(/\n/)
+              .map(text)
+              .filter(Boolean)
+              .filter((line, i, lines) => i >= lines.findIndex((x) => /^\d+\s/.test(x)))
+              .join(' ');
+        const key = addressKey(raw);
+        if (!key) return '';
+        addresses.push(key);
+      }
+    }
+    return unique(addresses).length === 1 ? addresses[0] : '';
+  }
+  function packageAddress(doc, ids, cache) {
+    const direct = shippingAddress(doc);
+    const orders = ids.map((id) => cache.get(id)?.destination);
+    if (orders.some((a) => a && direct && a !== direct)) return '';
+    if (ids.length > 1 && (!orders.every(Boolean) || unique(orders).length !== 1)) return '';
+    return direct || orders[0] || '';
+  }
+  function mergeAddress(a, b) {
+    if (a && b && a !== b) fail('同一记录收货地址冲突，原数据保留，请核实地址');
+    return a || b || '';
+  }
+  function route(row, locations = []) {
+    const key = row.destination;
+    if (!locations.length || !key || key !== addressKey(key)) return '地址待确认';
+    if (locations.some((w) => w.key === key)) return '寄往 MOD';
+    const stripUnit = (k) => k.replace(/ UNIT [A-Z0-9-]+ /, ' ');
+    if (
+      key.includes(' UNIT ') &&
+      locations.some((w) => w.key.includes(' UNIT ') && stripUnit(w.key) === stripUnit(key))
+    )
+      return '与仓库不符';
+    // Same building or postal area may use a unit, alias or a recipient-specific code.
+    if (locations.some((w) => w.key.slice(-5) === key.slice(-5) || w.key.split(' ')[0] === key.split(' ')[0]))
+      return '地址待确认';
+    return '与仓库不符';
+  }
+  function warehouse(r, id) {
+    const street = [r.ADDRESS, r.ADDRESS2, r.APT && r.APT !== 'N/A' ? 'UNIT ' + r.APT : '']
+      .filter((v) => v && v !== 'N/A')
+      .join(' ');
+    const key = addressKey([street, r.CITY, r.STATE, r.ZIP, r.COUNTRY].join(' '));
+    if (
+      !key ||
+      !r.CITY ||
+      !r.ADDRESS ||
+      !r.STATE ||
+      !r.ZIP ||
+      !/^(?:United States(?: of America)?|USA|US)$/i.test(r.COUNTRY)
+    )
+      fail('仓库地址不完整，请核对 Locations');
+    return { id, key };
+  }
   function validatePack(p, pending = false) {
     if (
       !validAlias(p.source) ||
+      (p.destination != null &&
+        (typeof p.destination !== 'string' || addressKey(p.destination) !== p.destination)) ||
       (!pending && (!validTrack(p.tracking) || typeof p.tracking !== 'string')) ||
       !Array.isArray(p.orders) ||
       !p.orders.every((x) => typeof x === 'string' && /^\d{3}-\d{7}-\d{7}$/.test(x)) ||
@@ -422,7 +529,14 @@
         fail(p.source + ' · ' + p.tracking + ' 明细冲突，保留原数据。请核实后再导入');
       index.set(
         keyOf(p),
-        q ? { ...q, orders: unique([...q.orders, ...p.orders]), review: q.review && p.review } : p,
+        q
+          ? {
+              ...q,
+              destination: mergeAddress(q.destination, p.destination),
+              orders: unique([...q.orders, ...p.orders]),
+              review: q.review && p.review,
+            }
+          : p,
       );
     }
     return [...index.values()];
@@ -462,7 +576,18 @@
         errors.push('历史配送组信息不全，请复核 ' + (ids[0] || '订单号待识别'));
         continue;
       }
-      const row = { source, order: ids[0], status, items };
+      const card = box.closest('.a-box-group');
+      const row = {
+        source,
+        order: ids[0],
+        status,
+        items,
+        destination:
+          shippingAddress(box) ||
+          (!card?.querySelector('.delivery-box .shipping-address,.delivery-box .ship-to-address')
+            ? shippingAddress(card)
+            : ''),
+      };
       const key = pendingKey(row);
       row.copy = (occurrences.get(key) || 0) + 1;
       occurrences.set(key, row.copy);
@@ -478,9 +603,19 @@
     for (const r of [...old, ...incoming]) {
       if (typeof r.status !== 'string' || !positive(r.copy) || !Array.isArray(r.items))
         fail('待补物流数据无效');
-      validatePack({ source: r.source, orders: [r.order], items: r.items, amount: null, review: true }, true);
+      validatePack(
+        {
+          source: r.source,
+          destination: r.destination,
+          orders: [r.order],
+          items: r.items,
+          amount: null,
+          review: true,
+        },
+        true,
+      );
       const key = pendingKey(r) + '/' + r.copy;
-      index.set(key, r);
+      index.set(key, { ...r, destination: mergeAddress(index.get(key)?.destination, r.destination) });
     }
     return [...index.values()];
   }
@@ -516,6 +651,7 @@
             source,
             tracking,
             orders: order.ids,
+            destination: packageAddress(doc, order.ids, cache),
             review: order.confidence !== '已确认',
             amount,
             items: items.map(({ asin, name, quantity, price }) => ({
@@ -873,6 +1009,7 @@
   function parseRow(r, kind) {
     const id = r.ID;
     if (!/^\d+$/.test(id)) fail('记录编号缺失');
+    if (kind === 'locations') return warehouse(r, id);
     if (kind === 'commits') return { id };
     if (kind === 'orders') {
       const tracking = normalizeTracking(r.TRACKING);
@@ -912,26 +1049,28 @@
   }
   function page(kind) {
     const fields =
-      kind === 'commits'
-        ? ['ID', 'ITEM', 'UPC', 'BATCH', 'EXPIRES']
-        : kind === 'orders'
-          ? ['ID', 'TRACKING', 'STATUS', 'RECEIPT']
-          : [
-              'ID',
-              'RECEIPT ID',
-              'TRACKING NUMBERS',
-              'ITEM',
-              'QTY',
-              'VOID',
-              'VERIFIED',
-              'COMMITTED',
-              'CREATED DATE',
-              'PRICE',
-              'COMMISSION',
-              'TAX',
-              'TOTAL PRICE',
-              'EXT TOTAL',
-            ];
+      kind === 'locations'
+        ? ['ID', 'ADDRESS', 'ADDRESS2', 'APT', 'CITY', 'STATE', 'ZIP', 'COUNTRY']
+        : kind === 'commits'
+          ? ['ID', 'ITEM', 'UPC', 'BATCH', 'EXPIRES']
+          : kind === 'orders'
+            ? ['ID', 'TRACKING', 'STATUS', 'RECEIPT']
+            : [
+                'ID',
+                'RECEIPT ID',
+                'TRACKING NUMBERS',
+                'ITEM',
+                'QTY',
+                'VOID',
+                'VERIFIED',
+                'COMMITTED',
+                'CREATED DATE',
+                'PRICE',
+                'COMMISSION',
+                'TAX',
+                'TOTAL PRICE',
+                'EXT TOTAL',
+              ];
     for (const table of document.querySelectorAll('table')) {
       if (!table.offsetWidth || !table.rows.length) continue;
       const headers = Array.from(table.rows[0].cells, (c) => text(c.innerText).toUpperCase());
@@ -970,11 +1109,13 @@
     if (!p)
       fail(
         '请先打开 ' +
-          (kind === 'commits'
-            ? 'Commitments → View'
-            : kind === 'orders'
-              ? 'Order Management → Tracking'
-              : 'Receiving Analytics → Received Items') +
+          (kind === 'locations'
+            ? 'Deals → Locations'
+            : kind === 'commits'
+              ? 'Commitments → View'
+              : kind === 'orders'
+                ? 'Order Management → Tracking'
+                : 'Receiving Analytics → Received Items') +
           '，清除筛选并等待加载完成',
       );
     const all = new Map(),
@@ -1018,7 +1159,12 @@
     return m;
   }
   function reconcile(db) {
-    const a = group(db.packs, 'tracking'),
+    const eligible = db.packs.filter((p) => route(p, db.locations) === '寄往 MOD');
+    const excluded = group(
+      db.packs.filter((p) => route(p, db.locations) !== '寄往 MOD'),
+      'tracking',
+    );
+    const a = group(eligible, 'tracking'),
       b = group(
         db.lines.filter((r) => r.void !== true),
         'tracking',
@@ -1033,7 +1179,9 @@
         shipped = items.length && items.every((i) => positive(i.quantity)) ? sum(items, 'quantity') : null;
       const received = lines.length ? sum(lines, 'qty') : null;
       const labels = [];
-      if (!tracking) labels.push('物流号待拆分');
+      const conflict = excluded.has(tracking);
+      if (conflict) labels.push('同号存在未确认或不同地址，待复核');
+      else if (!tracking) labels.push('物流号待拆分');
       else if (packs.length > 1) labels.push('跨账号同号待复核');
       else if (!packs.length) labels.push('待导入 Amazon');
       else if (!lines.length)
@@ -1074,7 +1222,7 @@
         packs,
         lines,
         orders,
-        shipped: packs.length === 1 ? shipped : null,
+        shipped: !conflict && packs.length === 1 ? shipped : null,
         received,
         status: labels.join(' · ') || '数量与型号一致',
         total: lines.length ? sum(lines, 'total') : null,
@@ -1125,7 +1273,7 @@
   panel.hidden = true;
   const header = el(panel, 'header');
   el(header, 'strong', amazon ? 'Amazon · 包裹采集' : 'MaxOutDeals · 收货对账');
-  el(header, 'small', '本地数据 · v1.2.0');
+  el(header, 'small', '本地数据 · v1.3.0');
   el(header, 'button', '关闭').onclick = () => {
     panel.hidden = true;
     open.hidden = false;
@@ -1188,7 +1336,7 @@
   alias.hidden = !amazon;
   if (amazon) {
     hint.textContent =
-      '只读取当前已加载页面。每个隔离浏览器使用唯一且固定的别名，翻页后再次采集。导出文件含订单明细，请私下保管。';
+      '只读取当前已加载页面。导出含标准化收货地址，包含其他目的地。每个隔离浏览器使用唯一且固定的别名，翻页后再次采集。导出文件含订单明细，请私下保管。';
     action(
       '采集当前页',
       async () => {
@@ -1223,12 +1371,12 @@
       const pending = (load().pending || []).filter((r) => r.source === source);
       if ((!packs.length && !pending.length) || source !== GM_getValue('mod-source', ''))
         fail('请先采集该来源');
-      download('Amazon-' + source + '-' + Date.now(), { format: 'mod-amazon-1', source, packs, pending });
-      say('已生成 ' + packs.length + ' 个包裹，待补物流 ' + pendingCount(pending));
+      download('Amazon-' + source + '-' + Date.now(), { format: 'mod-amazon-2', source, packs, pending });
+      say('已生成 ' + packs.length + ' 个包裹，无物流原始记录 ' + pendingCount(pending));
     });
   } else {
     hint.textContent =
-      '先清除筛选。在 Receiving Analytics → Received Items 同步收货，在 Order Management → Tracking 同步报单。切到 Commit 核价选择月份，在 Commitments → View 读取实际 GROUP。';
+      '在 Deals → Locations 清除筛选并同步仓库地址。在 Receiving Analytics → Received Items 同步收货，在 Order Management → Tracking 同步报单。切到 Commit 核价选择月份，在 Commitments → View 读取实际 GROUP。';
     const file = el(tools, 'input');
     file.type = 'file';
     file.multiple = true;
@@ -1244,7 +1392,7 @@
         for (const f of files) {
           const x = JSON.parse(await f.text());
           if (
-            x.format !== 'mod-amazon-1' ||
+            !['mod-amazon-1', 'mod-amazon-2'].includes(x.format) ||
             !Array.isArray(x.packs) ||
             !Array.isArray(x.pending ?? []) ||
             !(x.packs.length || x.pending?.length) ||
@@ -1268,6 +1416,7 @@
         );
       });
     for (const [kind, label] of [
+      ['locations', '同步仓库地址'],
       ['lines', '同步收货'],
       ['orders', '同步报单'],
     ]) {
@@ -1277,7 +1426,8 @@
           const rows = await scan(kind, say),
             db = load(),
             ids = new Set(rows.map((r) => r.id));
-          if (db[kind].some((r) => !ids.has(r.id))) fail('缺少上次记录，请清除筛选并核实范围。原快照保留');
+          if ((db[kind] || []).some((r) => !ids.has(r.id)))
+            fail('缺少上次记录，请清除筛选并核实范围。原快照保留');
           commit({ ...db, [kind]: rows, [kind + 'At']: new Date().toLocaleString() });
           say('同步完成 · ' + rows.length + ' 条，范围为当前筛选下全部分页');
         },
@@ -1436,6 +1586,26 @@
       if (r.historyAt) el(d, 'small', '历史读取时间 ' + new Date(r.historyAt).toLocaleString());
     }
   }
+  function editDestination(box, row) {
+    el(box, 'button', '核对收货地址').onclick = () =>
+      run(() => {
+        const input = prompt(
+          '仅输入该包裹的收货街道、单元、城市、州缩写、邮编。请勿填写姓名或电话。留空可撤销地址。',
+          row.destination || '',
+        );
+        if (input === null) return;
+        const destination = addressKey(input);
+        if (input.trim() && !destination) fail('地址不完整，请按街道、单元、城市、州缩写、邮编填写');
+        const db = load(),
+          kind = row.tracking ? 'packs' : 'pending';
+        const identity = (r) => (kind === 'packs' ? keyOf(r) : pendingKey(r) + '/' + r.copy);
+        const target = db[kind].find((r) => identity(r) === identity(row));
+        if (!target || target.destination !== row.destination) fail('记录已更新，请重新打开面板');
+        target.destination = destination;
+        commit(db);
+        say('已更新本条收货地址，按当前仓库清单重新比对');
+      });
+  }
   function render() {
     const db = load(),
       pending = db.pending || [],
@@ -1450,7 +1620,7 @@
     el(
       stats,
       'p',
-      'Amazon  ' +
+      'Amazon 已采集（含待确认及其他地址）  ' +
         sources.length +
         ' 个来源 / ' +
         db.packs.length +
@@ -1487,18 +1657,57 @@
     if (!amazon && !month.options?.length) {
       option(month, '', '全部收货月份');
     }
-    const waiting = pending.filter(
-      (r) =>
-        (!scope.value || r.source === scope.value) &&
-        JSON.stringify(r).toLowerCase().includes(search.value.trim().toLowerCase()),
-    );
+    const inScope = (r) =>
+      (!scope.value || r.source === scope.value) &&
+      JSON.stringify(r).toLowerCase().includes(search.value.trim().toLowerCase());
+    if (!amazon)
+      el(
+        stats,
+        'p',
+        '仓库 ' +
+          (db.locations?.length || 0) +
+          ' 个 · ' +
+          (db.locationsAt || '请先同步仓库地址') +
+          ' · 寄往 MOD ' +
+          db.packs.filter((p) => route(p, db.locations) === '寄往 MOD').length +
+          ' 个有单号包裹',
+      );
+    if (amazon || [0, 2].includes(mode.selectedIndex)) {
+      for (const state of ['地址待确认', '与仓库不符']) {
+        const held = [...db.packs, ...pending].filter((r) => inScope(r) && route(r, db.locations) === state);
+        if (!held.length) continue;
+        const block = el(list, 'details');
+        el(
+          block,
+          'summary',
+          (amazon && !db.locations?.length ? '待 MOD 端比对' : state) +
+            ' · ' +
+            held.length +
+            ' 条 · 未计入收货对账',
+        ).style.display = 'list-item';
+        for (const r of held) {
+          const box = el(block, 'article');
+          el(
+            box,
+            'div',
+            [r.source, r.tracking, r.order || r.orders?.join(' / '), r.status, r.destination || '缺收货地址']
+              .filter(Boolean)
+              .join(' · '),
+          );
+          for (const i of r.items) el(box, 'div', (i.quantity ?? '?') + ' × ' + i.name + ' · ' + i.asin);
+          editDestination(box, r);
+        }
+      }
+    }
+    const waiting = pending.filter((r) => inScope(r) && route(r, db.locations) === '寄往 MOD');
     if (waiting.length && (amazon || [0, 2, 4].includes(mode.selectedIndex))) {
       const block = el(list, 'details');
       el(block, 'summary', '待补物流 · ' + pendingCount(waiting)).style.display = 'list-item';
       el(block, 'small', '仅记录 Amazon 已送达商品。无物流依据，不计入已匹配或少收。');
       for (const r of waiting) {
         const box = el(block, 'article');
-        el(box, 'div', r.source + ' · ' + r.order + ' · ' + r.status);
+        el(box, 'div', r.source + ' · ' + r.order + ' · ' + r.status + ' · ' + r.destination);
+        editDestination(box, r);
         for (const i of r.items) el(box, 'div', (i.quantity ?? '?') + ' × ' + i.name + ' · ' + i.asin);
       }
     }
@@ -1547,6 +1756,8 @@
       el(s, 'span', fmt(amazon ? (a.amount == null ? null : Math.round(a.amount * 100)) : r.total));
       for (const p of r.packs) {
         const box = el(d, 'article');
+        el(box, 'small', '寄往 MOD · ' + p.destination);
+        editDestination(box, p);
         el(
           box,
           'div',

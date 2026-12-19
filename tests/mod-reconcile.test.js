@@ -9,11 +9,17 @@ assert.notEqual(core, src, 'Missing userscript UI boundary');
 const env = {};
 vm.runInNewContext(
   core +
-    'globalThis.api={merge,parseRow,reconcile,extract,scan,mergePending,pendingCount,parseHistory,priceAudit,parseDeal,modDay,auditMonth,historyTargets};})();',
+    'globalThis.api={merge,parseRow,reconcile,extract,scan,mergePending,pendingCount,parseHistory,priceAudit,parseDeal,modDay,auditMonth,historyTargets,addressKey,shippingAddress,packageAddress,route};})();',
   env,
 );
 const { merge, parseRow, reconcile, extract, scan } = env.api;
+const destination = '123 TEST RD UNIT C5 SAMPLE DE 19701';
+const locations = [
+  { id: '1', key: destination },
+  { id: '2', key: destination.replace('C5', 'C27') },
+];
 const p = {
+  destination,
   source: 'A',
   tracking: 'TBA000001111',
   orders: [],
@@ -38,7 +44,7 @@ const row = {
   VOID: 'radio_button_unchecked',
 };
 const line = parseRow(row, 'lines');
-const db = { packs: [p], lines: [line], orders: [], mapping: { Black: 'B000000001' } };
+const db = { locations, packs: [p], lines: [line], orders: [], mapping: { Black: 'B000000001' } };
 const status = (changes) => reconcile({ ...db, ...changes })[0].status;
 test('两个隔离来源，重复导入不翻倍，跨来源同号不归属', () => {
   const packs = merge([p], [p, { ...p, source: 'B' }]);
@@ -187,7 +193,15 @@ test('隔离浏览器导出 → 主浏览器多文件导入 → 重复导入 →
     [{ ...p, source: 'B', tracking: 'TBA999999999' }],
     'B',
   ).exportFile();
+  const payload = JSON.parse(await a.text());
+  assert.equal(payload.format, 'mod-amazon-2');
+  assert.equal(payload.packs[0].destination, destination);
+  const legacy = new Blob([
+    JSON.stringify({ ...payload, format: 'mod-amazon-1', packs: [{ ...p, destination: undefined }] }),
+  ]);
   const hub = browser('www.maxoutdeals.com', [], '');
+  assert.equal((await hub.loadFiles([legacy]))[0].destination, undefined);
+  assert.equal((await hub.loadFiles([a]))[0].destination, destination);
   assert.equal((await hub.loadFiles([a, b])).length, 2);
   assert.equal((await hub.loadFiles([a, b])).length, 2);
   const c = await browser('www.amazon.com', [{ ...p, source: 'C' }], 'C').exportFile();
@@ -448,4 +462,91 @@ test('同 Deal 只补缺失的历史，月份筛选与核价导出共用同一�
   assert.equal(rows.length, 1);
   assert.equal(rows[0].suspectedOnePercent, true);
   assert.equal(rows[0].delta, null);
+});
+test('从 Locations 解析仓库，规范街道和 ZIP+4，严格区分单元号', async () => {
+  const { route, addressKey } = env.api;
+  const fields = ['ID', 'ADDRESS', 'ADDRESS2', 'APT', 'CITY', 'STATE', 'ZIP', 'COUNTRY'];
+  const cells = (values) => ({ cells: values.map((innerText) => ({ innerText })) });
+  const next = { offsetWidth: 1, parentElement: { innerText: '1 - 2 of 2', querySelector: () => null } };
+  env.document = {
+    querySelectorAll: (s) =>
+      s === 'table'
+        ? [
+            {
+              offsetWidth: 1,
+              rows: [
+                cells(fields),
+                cells(['']),
+                ...['C5', 'C27'].map((u, i) =>
+                  cells([
+                    String(i + 1),
+                    '123 Test Road, Unit ' + u,
+                    'N/A',
+                    'N/A',
+                    'Sample',
+                    'DE',
+                    '19701',
+                    'United States of America',
+                  ]),
+                ),
+              ],
+            },
+          ]
+        : [next],
+  };
+  const found = await scan('locations', () => {});
+  assert.deepEqual(
+    [...found].map((w) => w.key),
+    locations.map((w) => w.key),
+  );
+  assert.equal(addressKey('123 Test Rd., Suite C-5, Sample, Delaware 19701-0123'), destination);
+  assert.equal(route(p, found), '寄往 MOD');
+  assert.equal(route({ ...p, destination: destination.replace('C5', 'C27') }, found), '寄往 MOD');
+  assert.equal(route({ ...p, destination: destination.replace('C5', 'C50') }, found), '与仓库不符');
+  assert.equal(route({ ...p, destination: destination.replace(' UNIT C5', '') }, found), '地址待确认');
+  assert.equal(route(p, []), '地址待确认');
+  assert.equal(addressKey('Sample DE 19701'), '');
+});
+test('未同步、旧数据、其他目的地不报少收，同号入库保留冲突提示', () => {
+  for (const a of [
+    { ...p, destination: '' },
+    { ...p, destination: '89 OTHER RD TOWN CA 90210' },
+  ]) {
+    assert.equal(reconcile({ ...db, packs: [a], lines: [] }).length, 0);
+    const [r] = reconcile({ ...db, packs: [a] });
+    assert.equal(r.shipped, null);
+    assert.equal(r.received, 4);
+    assert.match(r.status, /地址/);
+    assert.doesNotMatch(r.status, /少收|多收|一致/);
+  }
+  assert.equal(reconcile({ ...db, locations: [], lines: [] }).length, 0);
+  assert.equal(merge([{ ...p, destination: undefined }], [p])[0].destination, destination);
+  assert.equal(merge([p], [{ ...p, destination: undefined }])[0].destination, destination);
+  assert.throws(() => merge([p], [{ ...p, destination: locations[1].key }]), /地址冲突/);
+});
+test('仅采集配送地址，忽略姓名和账单，合包多地址无法归属', () => {
+  const { shippingAddress, packageAddress } = env.api;
+  const html =
+    '<ul class="displayAddressUL"><li class="displayAddressFullName">Private Name</li><li class="displayAddressAddressLine1">123 Test Rd</li><li class="displayAddressAddressLine2">#C5</li><li class="displayAddressCityStateOrRegionPostalCode">Sample, DE 19701</li></ul>';
+  const doc = parseHTML(
+    '<body><div><h4>Shipping address</h4>' +
+      html +
+      '</div><div id="billingAddress">' +
+      html.replace('C5', 'C27') +
+      '</div></body>',
+  ).document;
+  assert.equal(shippingAddress(doc), destination);
+  const cache = new Map([
+    ['1', { destination }],
+    ['2', { destination: locations[1].key }],
+  ]);
+  assert.equal(packageAddress(doc, ['1', '2'], cache), '');
+  assert.equal(packageAddress(doc, ['1'], cache), destination);
+  assert.equal(shippingAddress(parseHTML('<div id="billingAddress">' + html + '</div>').document), '');
+  assert.equal(
+    shippingAddress(
+      parseHTML('<div id="shippingAddress">' + html + html.replace('C5', 'C27') + '</div>').document,
+    ),
+    '',
+  );
 });
