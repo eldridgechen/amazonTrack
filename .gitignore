@@ -1,1 +1,17 @@
 node_modules/
+/.taste-skill/
+*.sqlite
+*.sqlite-*
+MOD-review-*.json
+Amazon-*-*.json
+MOD-prices-*.json
+AmazonTrack-*.csv
+amazon-tracking-*.csv
+/output/playwright/
+# Keep the client, extensions and local testing artifacts out of userscript commits.
+/apps/desktop/*
+!/apps/desktop/mod-assist.user.js
+/extension/
+*.zip
+.env*
+.DS_Store

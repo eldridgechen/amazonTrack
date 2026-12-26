@@ -1,6 +1,6 @@
 # MOD 对账助手使用说明
 
-适用版本 **1.3.0** · [安装或更新 MOD 对账助手](https://raw.githubusercontent.com/eldridgechen/amazonTrack/main/mod-reconcile.user.js) · [项目仓库](https://github.com/eldridgechen/amazonTrack)
+适用版本 **1.3.1** · [安装或更新 MOD 对账助手](https://raw.githubusercontent.com/eldridgechen/amazonTrack/main/mod-reconcile.user.js) · [项目仓库](https://github.com/eldridgechen/amazonTrack)
 
 **先核收货地址，再核物流和件数，最后按实际 GROUP 核价。** 同一个 Amazon 账号可能同时有自用单、其他平台订单和 MOD 订单。只有收货地址与 MOD 仓库清单匹配，才把该包裹计入 MOD 应收数量。
 
@@ -10,7 +10,13 @@
 2. 主浏览器登录 MOD，进入 **Deals → Locations**，清除筛选，等仓库表格加载完成。点右下角 **MOD 对账 → 同步仓库地址**。核对仓库数量和时间。首次未同步时，所有 Amazon 记录都先待确认。
 3. 每个 Amazon 账号保持原来的浏览器隔离，分别填写固定来源别名，如 AMZ-01、AMZ-02。不要换号登录，不要把相同别名用于不同账号。只有主浏览器需要登录 MOD。每个主浏览器配置只用于一个 MOD 账号。
 
-**先升级 MOD 端。** 1.3.0 可导入旧版来源文件，缺地址的记录会待确认。新版文件使用 `mod-amazon-2`，旧版助手无法导入，以免跳过地址核对。
+**先升级 MOD 端。** 1.3.1 可导入旧版来源文件，缺地址的记录会待确认。新版文件使用 `mod-amazon-2`，旧版助手无法导入，以免跳过地址核对。
+
+## 减少重复访问
+
+同一来源、页面和范围下，短期内复用完整采集结果并保留原采集时间。刷新页面和切换账号后请重新确认来源。两分钟内如需复查，Amazon 端点「重新读取当前页」，MOD 端勾选「本次重新读取」。每个脚本独立控制本标签页的 Amazon 请求间隔，不要同时在多个窗口启动同一批读取。
+
+「中止读取」用于停止当前任务。遇到登录提示、人工验证、访问限制或分页异常时，先由本人处理，再按需要重新发起。读取中断不会把不完整的 MOD 明细当成完整新快照。正式报单前请在平台核实最新记录。
 
 ## 每次对账
 

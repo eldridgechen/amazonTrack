@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MOD 对账助手 · Amazon 多账号
 // @namespace    https://github.com/eldridgechen/amazonTrack/mod
-// @version      1.3.0
+// @version      1.3.1
 // @description  独立采集 Amazon 包裹，离线合并隔离浏览器数据，核对 MaxOutDeals 收货
 // @match        https://www.amazon.com/your-orders/*
 // @match        https://www.amazon.com/gp/css/order-history*
@@ -309,7 +309,8 @@
       // pooled; differing prices must remain unresolved, never averaged or picked first.
       const priceSet = new Set(candidates.map((p) => p.price));
       const product = candidates.length && priceSet.size === 1 ? candidates[0] : null;
-      const item = { ...pkg, name: pkg.name || product?.name || '', price: null };
+      const titles = unique(candidates.map((p) => p.name));
+      const item = { ...pkg, name: pkg.name || (titles.length === 1 ? titles[0] : ''), price: null };
       const validQty = Number.isSafeInteger(pkg.quantity) && pkg.quantity > 0;
       const identity = pkg.asin ? `asin:${pkg.asin}` : `image:${pkg.key}`;
       const consumed = (used.get(identity) || 0) + (validQty ? pkg.quantity : 0);
@@ -335,15 +336,121 @@
     });
     return { items, amount: complete ? cents / 100 : null, state: complete ? '已确认' : '待识别' };
   }
-  async function fetchDocument(url) {
-    const response = await fetch(url, { credentials: 'include', redirect: 'follow' });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    if (/\/checkpoint\//i.test(response.url || '')) throw new Error('Amazon 需要人工验证');
-    if (!sameOrigin(response.url || url) || /(?:signin|captcha)/i.test(response.url || ''))
-      throw new Error('读取失败');
-    return new DOMParser().parseFromString(await response.text(), 'text/html');
+  // Per userscript and document, never shared via localStorage or GM storage.
+  const amazonReads = new WeakMap();
+  const amazonReuseMs = 120000;
+  let amazonPageRevision = 0;
+  // One queue for both kinds of request in this userscript and document.
+  // A local pacing choice, not a guarantee about the site's limits.
+  const amazonInterval = 1000;
+  let nextAmazonRequest = 0, amazonStopped = false, inFlight;
+  function stopAmazon(manual = true) {
+    amazonStopped = manual;
+    inFlight?.abort();
   }
-  async function resolveAmount(doc, orderCache = new Map()) {
+  class AmazonReadStop extends Error {}
+  class AmazonPageError extends Error {}
+
+  function amazonAccount(doc = document) {
+    return text(doc.querySelector('#nav-link-accountList-nav-line-1,#nav-link-accountList .nav-line-1')?.textContent);
+  }
+
+  const amazonBlockedPath = /(?:signin|sign-in|login|captcha|checkpoint|challenge|\/ap\/(?:cvf|mfa)|\/ax\/claim\/verify)/i;
+  function amazonRestricted(doc) {
+    if (doc === document && amazonBlockedPath.test(location.pathname)) return true;
+    const account = amazonAccount(doc);
+    if (/^(?:hello,?\s*)?(?:sign[ -]?in|log[ -]?in|登录|登入)$/i.test(account)) return true;
+    if (doc !== document && account && amazonAccount() && account !== amazonAccount()) return true;
+    if (doc.querySelector(
+      '#captchacharacters,#auth-captcha-image,#ap_password,#ap_email,#authportal-main-section,#auth-mfa-form,' +
+      'form[name="signIn"],form[action*="signin"],form[action*="validateCaptcha"],' +
+      'form[action*="checkpoint"],form[action*="captcha"],input[name="cvf_captcha_input"]',
+    )) return true;
+    const challenge = /^(?:amazon(?:\.com)?\s*[:–-]?\s*)?(?:sign[ -]?in|robot check|captcha|security check|verify (?:your identity|you are human)|authentication required|too many requests|service unavailable|access denied|rate limit exceeded|登录|登入|请完成验证|請完成驗證)(?=\s|$|[.:!：])/i;
+    for (const heading of doc.querySelectorAll('title,h1,h2,h3,h4')) {
+      if (challenge.test(text(heading.textContent))) return true;
+    }
+    const human = /(?:sorry,?\s*)?we (?:just )?need to make sure you['’]re not a robot|enter the characters you see (?:below|in this image)|automated access to amazon data|click the button below to continue shopping|too many requests|rate limit exceeded|please verify (?:that )?you are (?:a )?human|请输入图中显示的字符|請輸入圖中顯示的字元/i;
+    for (const p of doc.querySelectorAll('p,body > div,body > span,body')) {
+      if (p.tagName === 'P' && human.test(text(p.textContent))) return true;
+      if ([...p.childNodes].some(n => n.nodeType === 3 && human.test(n.data))) return true;
+    }
+    return false;
+  }
+
+  function amazonLinks() {
+    const tracker = /\/progress-tracker(?:\/|$)/i.test(location.pathname);
+    const id = tracker && trackingFromDeliveryCard(document);
+    if (id && /^[A-Z0-9-]{8,50}$/.test(id) && /\d/.test(id))
+      return [{ url: location.href, fallbackOrder: '', current: true }];
+    return packageLinks();
+  }
+
+  // The URL and account label only participate in a transient digest. Keep no
+  // request parameters, account names, shipping addresses or HTML in the cache key.
+  async function amazonDigest(value) {
+    if (!globalThis.crypto?.subtle || typeof TextEncoder === 'undefined') return '';
+    try {
+      const bytes = new TextEncoder().encode(JSON.stringify(value));
+      return new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)).join('.');
+    } catch (_) {
+      return ''; // No reliable key, so no reuse.
+    }
+  }
+
+  function amazonScope(links, source = '', extra = null) {
+    return amazonDigest([
+      source, amazonPageRevision, location.href, amazonAccount(), links, extra,
+      links[0]?.current ? [trackingFromDeliveryCard(document), [...packageOrderLinks(document)], packageItems(document)] : null,
+    ]);
+  }
+
+  function amazonRecent(key) {
+    const last = amazonReads.get(document);
+    const age = last && Date.now() - last.at;
+    if (key && last?.key === key && age >= 0 && age < amazonReuseMs) return last;
+    amazonReads.delete(document);
+    return null;
+  }
+
+  function amazonGuard() {
+    const page = document, path = location.href, account = amazonAccount(), revision = amazonPageRevision;
+    return () => {
+      if (amazonStopped || page !== document || path !== location.href || revision !== amazonPageRevision ||
+          account !== amazonAccount() || amazonRestricted(document))
+        throw new AmazonReadStop();
+    };
+  }
+
+  async function fetchDocument(url, guard = () => {}, started) {
+    guard();
+    try {
+      const wait = Math.min(amazonInterval, nextAmazonRequest - Date.now());
+      if (wait > 0) await new Promise(resolve => setTimeout(resolve, wait));
+      guard();
+      inFlight = globalThis.AbortController ? new AbortController() : null;
+      nextAmazonRequest = Date.now() + amazonInterval;
+      started?.();
+      const response = await fetch(url, { credentials: 'include', redirect: 'follow', signal: inFlight?.signal });
+      guard();
+      const target = absoluteUrl(response.url || url);
+      if (!target || target.origin !== location.origin ||
+          amazonBlockedPath.test(target.pathname) ||
+          [401, 403, 408, 429, 503].includes(response.status) || response.status >= 500)
+        throw new AmazonReadStop();
+      const doc = new DOMParser().parseFromString(await response.text(), 'text/html');
+      guard();
+      if (amazonRestricted(doc)) throw new AmazonReadStop();
+      if (!response.ok) throw new AmazonPageError('HTTP ' + Number(response.status));
+      return doc;
+    } catch (error) {
+      if (error instanceof AmazonPageError) throw error;
+      throw new AmazonReadStop(); // Network interruptions and error strings must not leak the URL.
+    } finally {
+      inFlight = null;
+    }
+  }
+  async function resolveAmount(doc, orderCache = new Map(), guard) {
     const packages = packageItems(doc),
       products = [];
     const orderDiagnostics = [];
@@ -351,13 +458,14 @@
     for (const [id, url] of packageOrderLinks(doc)) {
       try {
         if (!orderCache.has(id)) {
-          const orderDoc = await fetchDocument(url);
+          const orderDoc = await fetchDocument(url, guard);
           const parsed = orderItems(orderDoc, id);
           const productImageLinks = [...orderDoc.querySelectorAll(PRODUCT_LINK)].filter((a) =>
             a.querySelector('img'),
           ).length;
           orderCache.set(id, { parsed, productImageLinks, destination: shippingAddress(orderDoc) });
         }
+        if (orderCache.get(id).failure) throw orderCache.get(id).failure;
         const { parsed, productImageLinks } = orderCache.get(id);
         products.push(...parsed);
         orderDiagnostics.push({
@@ -369,9 +477,12 @@
           })),
           productImageLinks,
         });
-      } catch (_) {
+      } catch (error) {
+        if (error instanceof AmazonReadStop) throw error;
         failed = true;
-        orderDiagnostics.push({ failed: true });
+        const failure = error instanceof AmazonPageError ? error : new AmazonPageError();
+        orderCache.set(id, { failure });
+        orderDiagnostics.push({ failed: true, reason: failure.message });
       }
     }
     const result = reconcileItems(packages, products);
@@ -520,13 +631,40 @@
   function signature(p) {
     return JSON.stringify(p.items.map((i) => [i.asin || i.name, i.quantity, i.price]).sort());
   }
+  // Re-reading the same package may resolve previously ambiguous prices. Never
+  // infer a price by order, position, title, or a partial sum of its products.
+  function completePrices(partial, full) {
+    if (partial.amount !== null || full.amount === null || full.review || !partial.orders.length ||
+        unique(partial.orders).length !== partial.orders.length ||
+        JSON.stringify([...partial.orders].sort()) !== JSON.stringify([...full.orders].sort()) ||
+        partial.items.length !== full.items.length) return;
+    const byAsin = new Map();
+    let cents = 0;
+    for (const item of full.items) {
+      const price = Math.round(item.price * 100);
+      if (!item.asin || !positive(item.quantity) || !Number.isSafeInteger(price) || price / 100 !== item.price ||
+          (byAsin.has(item.asin) && byAsin.get(item.asin) !== item.price)) return;
+      byAsin.set(item.asin, item.price);
+      cents += price * item.quantity;
+    }
+    if (!Number.isSafeInteger(cents) || cents / 100 !== full.amount) return;
+    const items = partial.items.map(item => ({ ...item, price: item.price ?? byAsin.get(item.asin) }));
+    if (items.some(item => !item.asin || !positive(item.quantity)) || signature({ items }) !== signature(full)) return;
+    return items;
+  }
   function merge(old, incoming) {
     const index = new Map(old.map((p) => [keyOf(p), p]));
     for (const p of incoming) {
       validatePack(p);
       const q = index.get(keyOf(p));
-      if (q && signature(q) !== signature(p))
-        fail(p.source + ' · ' + p.tracking + ' 明细冲突，保留原数据。请核实后再导入');
+      if (q && signature(q) !== signature(p)) {
+        const destination = mergeAddress(q.destination, p.destination);
+        const items = completePrices(q, p);
+        if (items) index.set(keyOf(p), { ...q, items, amount: p.amount, review: p.review, destination });
+        else if (!completePrices(p, q))
+          fail(p.source + ' · ' + p.tracking + ' 明细冲突，保留原数据。请核实后再导入');
+        continue;
+      }
       index.set(
         keyOf(p),
         q
@@ -629,30 +767,47 @@
       (items.every((i) => positive(i.quantity)) ? sum(items, 'quantity') + ' 件' : '件数待识别')
     );
   }
-  async function extract(source, progress) {
+  function amazonPlan(source) {
     if (!validAlias(source)) fail('请使用 1–32 位字母、汉字、数字、点、横线或下划线作为来源别名');
-    const links = packageLinks(),
-      cache = new Map(),
-      incoming = [],
-      errors = [];
+    const guard = amazonGuard();
+    const links = amazonLinks(), errors = [];
+    if (amazonRestricted(document)) return { guard, links, pending: [], cancelled: 0, errors, restricted: true };
     const { pending, cancelled } = historyRows(source, errors);
     if (!links.length && !pending.length && !cancelled && !errors.length)
       fail('未找到物流链接或历史配送记录，请等待订单加载完成');
-    for (const [j, l] of links.entries()) {
-      progress('读取当前页包裹 ' + (j + 1) + ' / ' + links.length);
+    return { guard, links, pending, cancelled, errors };
+  }
+
+  async function extract(source, progress, plan = amazonPlan(source)) {
+    const { links, pending, cancelled, errors, guard } = plan;
+    const cache = new Map(), incoming = [];
+    let stopped = !!plan.restricted, attempted = 0;
+    for (const [j, link] of links.entries()) {
+      if (stopped) break;
       try {
-        const doc = await fetchDocument(l.url),
-          tracking = trackingFromDeliveryCard(doc);
-        if (!validTrack(tracking)) fail('未显示有效物流号，请在发货后重试');
-        const { items, amount } = await resolveAmount(doc, cache),
-          order = packageOrders(doc, l.fallbackOrder);
+        guard();
+        progress('读取当前页包裹 ' + (j + 1) + ' / ' + links.length);
+        const doc = link.current ? document : await fetchDocument(link.url, guard, () => { attempted++; });
+        if (link.current) attempted++;
+        const tracking = trackingFromDeliveryCard(doc);
+        if (!validTrack(tracking)) throw new AmazonPageError('未显示有效物流号，请在发货后重试');
+        const { items, amount, orderDiagnostics } = await resolveAmount(doc, cache, guard);
+        guard();
+        const order = packageOrders(doc, link.fallbackOrder);
+        if (orderDiagnostics.some(item => !item.itemCount)) {
+          const reason = orderDiagnostics.find(item => item.failed)?.reason || '缺少可读商品行';
+          errors.push('#' + (j + 1) + ' 订单详情待核对 ' + reason + '，本次未保存，原记录保留。');
+          continue;
+        }
+        const uncertain = orderDiagnostics.length > 0 && amount === null;
+        if (uncertain) errors.push('#' + (j + 1) + ' 本次金额待识别，请核对商品、件数和单价。');
         incoming.push(
           validatePack({
             source,
             tracking,
             orders: order.ids,
             destination: packageAddress(doc, order.ids, cache),
-            review: order.confidence !== '已确认',
+            review: order.confidence !== '已确认' || uncertain,
             amount,
             items: items.map(({ asin, name, quantity, price }) => ({
               asin: asin || '',
@@ -662,15 +817,19 @@
             })),
           }),
         );
-      } catch (e) {
-        errors.push('#' + (j + 1) + ' ' + e.message);
-        if (e.message.includes('人工验证')) {
-          errors.push('剩余未尝试 ' + (links.length - j - 1) + ' 条');
+      } catch (error) {
+        if (error instanceof AmazonReadStop) {
+          stopped = true;
           break;
         }
+        errors.push('#' + (j + 1) + ' ' + (error instanceof AmazonPageError ? error.message : '包裹读取或解析失败'));
       }
     }
-    return { incoming: merge([], incoming), errors, pending, cancelled };
+    const remaining = links.length - attempted;
+    if (stopped) errors.push(amazonStopped ? '已手动中止，未尝试 ' + remaining + ' 个物流页。' :
+      '登录、人工验证、访问限制、读取中断或页面变化，已停止。未尝试 ' +
+      remaining + ' 个物流页。请先到 Amazon 核查，再手动采集。');
+    return { incoming: merge([], incoming), errors, pending, cancelled, stopped, remaining };
   }
 
   // Bind fields by rendered headers. Never consume a partial/changed page as an empty receipt.
@@ -908,8 +1067,71 @@
 
   // MOD page adapter. Only explicit user actions initiate a scan.
   const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  // A local convenience window, not a site rate limit. Never persist the page or its URL.
+  const modReuseMs = 2 * 60 * 1000;
+  let recentMod = new WeakMap();
+  let modRead = null;
+  function modScope() {
+    const path = typeof location === 'undefined' ? '' : location.pathname || '';
+    const route = path.match(/^\/p\/[\w@-]+(?:\/_fast\/\d+)?/)?.[0] || '';
+    return route + '/' + (globalThis.navigation?.currentEntry?.key || '');
+  }
+  function stopModRead(reason = '用户已中止') {
+    recentMod = new WeakMap();
+    if (modRead) modRead.stop ||= reason;
+  }
+  function checkModRead() {
+    if (modRead?.stop) fail(modRead.stop);
+    const path = typeof location === 'undefined' ? '' : location.pathname || '';
+    if (document.hidden) fail('页面已转入后台，已停止读取');
+    if (/\/(?:log[-_]?in|sign[-_]?in|log[-_]?out|home|auth|captcha|challenge|checkpoint)(?:\/|$)/i.test(path))
+      fail('登录状态已变或需要人工验证，请先回原站处理');
+    if (modRead && modRead.scope !== modScope()) fail('页面已切换，请重新核实同步范围');
+    // A receipt price or a GROUP number can be 403, 429 or 503. Look for actual error headings.
+    const restricted = /captcha|verify (?:that )?you are human|human verification|security check|too many requests|rate limit|access denied|session (?:has )?expired|\b(?:sign[- ]?in|log[- ]?in)\b|^(?:(?:http|error)\s*)?(?:403|429|503)(?:\s|$)|人工验证|验证码|访问受限|登录已过期/i;
+    if (restricted.test(document.title || '')) fail('原站限制访问或要求登录、人工验证');
+    const warnings = document.body?.querySelectorAll?.(
+      'h1,h2,[role="alert"],[role="alertdialog"],md-dialog,input[type="password"],' +
+      'iframe[src*="captcha" i],iframe[src*="challenge" i],.g-recaptcha,.h-captcha,#captcha',
+    ) || [];
+    for (const node of warnings) {
+      if (!node.offsetWidth || node.closest('[hidden],[aria-hidden="true"]') ||
+          getComputedStyle(node).visibility !== 'visible') continue;
+      if (node.matches('input,iframe,.g-recaptcha,.h-captcha,#captcha') || restricted.test(text(node.innerText)))
+        fail('原站限制访问或要求登录、人工验证');
+    }
+  }
+  async function withModRead(work) {
+    if (modRead) fail('已有读取任务，请等待或中止');
+    const job = { total: 0, attempted: 0, done: 0, unit: '条', scope: modScope() };
+    modRead = job;
+    try {
+      checkModRead();
+      await work(job);
+    } catch (error) {
+      stopModRead();
+      const count = job.total
+        ? ' · 已核实 ' + job.done + ' ' + job.unit + '，未尝试 ' + (job.total - job.attempted) + ' ' + job.unit
+        : ' · 未完成本次读取';
+      fail(error.message + count + '。本次未写入，保留原快照。');
+    } finally {
+      modRead = null;
+    }
+  }
+  function samePage(p, stamp) {
+    return p && stamp && stamp.scope === modScope() && Date.now() >= stamp.at && Date.now() - stamp.at < modReuseMs &&
+      p.start === stamp.start && p.end === stamp.end && p.total === stamp.total &&
+      JSON.stringify(p.rows) === stamp.visible;
+  }
+  function rememberPage(p, details) {
+    recentMod.set(p.table, {
+      ...details, scope: modScope(), at: Date.now(), start: p.start, end: p.end, total: p.total,
+      visible: JSON.stringify(p.rows),
+    });
+  }
   async function until(fn, msg) {
     for (let i = 0; i < 80; i++) {
+      checkModRead();
       const value = fn();
       if (value) return value;
       await delay(250);
@@ -923,6 +1145,7 @@
     );
   }
   async function readCommitment(row, upc) {
+    checkModRead();
     if (
       !row.isConnected ||
       text(
@@ -935,19 +1158,27 @@
     if (visibleDialogs().length) fail('请关闭已有弹窗后重试');
     const btn = row.querySelector('button[aria-label="View commitment history"]');
     if (!btn || btn.disabled) fail('未找到只读履约历史按钮');
+    if (modRead) modRead.attempted++;
     btn.click();
     const dialog = await until(() => {
       const d = visibleDialogs().find((el) => el.innerText.includes('COMMITMENT HISTORY:'));
       return d && d.innerText.includes('COMMIT:') && d;
     }, '等待 Commitment History 超时');
     try {
-      return parseHistory(dialog.innerText, upc);
+      checkModRead();
+      const history = parseHistory(dialog.innerText, upc);
+      const count = /\bCOMMITMENTS:\s*([\d,]+)/i.exec(dialog.innerText);
+      if (count && sum(history.rows.filter((r) => r.commit), 'qty') !== Number(count[1].replaceAll(',', '')))
+        fail('履约历史承诺数量不完整');
+      return history;
     } finally {
+      checkModRead();
       const ok = [...dialog.querySelectorAll('button')].find((b) => text(b.innerText) === 'OK');
       if (!ok) fail('请手动关闭履约历史');
       ok.click();
       await until(() => !dialog.isConnected || !visibleDialogs().includes(dialog), '履约历史未关闭');
       await delay(400);
+      checkModRead();
     }
   }
   function historyTargets(db, month, refresh) {
@@ -983,28 +1214,61 @@
     return wanted;
   }
   async function syncPrices(month, refresh) {
-    const wanted = historyTargets(load(), month, refresh);
-    if (!wanted.size) {
-      say('无需请求新历史。缺少 UPC 的行请复核收货记录。');
-      return;
-    }
-    let saved = 0;
-    await scan(
-      'commits',
-      (s) => say(s + ' · 已保存 ' + saved + ' 份履约历史'),
-      async (row, r) => {
-        if (wanted.has(r.UPC)) {
-          say('读取履约历史 · ' + r.ITEM + ' · 还需 ' + wanted.size + ' 种');
-          const history = await readCommitment(row, r.UPC);
-          const latest = load();
-          commit({ ...latest, histories: { ...latest.histories, [r.UPC]: history } });
-          saved++;
-          wanted.delete(r.UPC);
-        }
-        return !wanted.size;
-      },
-    );
-    say('已保存 ' + saved + ' 份履约历史 · 未找到 ' + wanted.size + ' 个 UPC。未找到不等于未绑定。');
+    return withModRead(async (job) => {
+      const before = load();
+      const wanted = historyTargets(before, month, refresh);
+      const evidence = (db) => JSON.stringify([db.linesAt, db.lines, db.deals, db.histories]);
+      if (!wanted.size) {
+        const times = unique(before.lines.filter((l) => l.void === false && (!month || l.day?.startsWith(month)))
+          .map((l) => before.histories?.[l.upc]?.readAt)).sort();
+        const range = times.length ? times[0] + (times.length > 1 ? ' 至 ' + times.at(-1) : '') : '未知';
+        say('仅查看本机历史，浏览器采集时间 ' + range + '，未重新访问。缺少 UPC 的行请复核。');
+        return;
+      }
+      const p = page('commits'), stamp = p && recentMod.get(p.table);
+      if (!refresh && samePage(p, stamp) && stamp.kind === 'commits' && stamp.month === month &&
+          stamp.remaining === JSON.stringify([...wanted].sort()) && stamp.evidence === evidence(before)) {
+        say('复用本页上次查询（' + stamp.time + '），未重新翻页或打开历史。' + stamp.summary +
+          ' 如需重查，请刷新所选月历史。');
+        return;
+      }
+      job.total = wanted.size;
+      job.unit = '个 UPC';
+      const requested = new Set(wanted);
+      const pending = {};
+      await scan(
+        'commits',
+        (s) => say(s + ' · 待保存 ' + job.done + ' 份履约历史'),
+        async (row, r) => {
+          if (wanted.has(r.UPC)) {
+            say('读取履约历史 · ' + r.ITEM + ' · 还需 ' + wanted.size + ' 种');
+            const history = await readCommitment(row, r.UPC);
+            if (history.name !== r.ITEM) fail('履约历史与当前商品名称不符');
+            pending[r.UPC] = history;
+            job.done++;
+            wanted.delete(r.UPC);
+          }
+          return !wanted.size;
+        },
+      );
+      checkModRead();
+      const latest = load();
+      if (evidence(latest) !== evidence(before)) fail('收货或履约记录已变更，请重新核查');
+      if (job.done) latest.histories = { ...latest.histories, ...pending };
+      // A valid history can still lack the receipt day. Do not open it again on
+      // a double-click, but allow newly discovered peer UPCs in the next query.
+      const remaining = [...historyTargets(latest, month, false)].filter((code) => requested.has(code)).sort();
+      const gaps = remaining.filter((code) => !wanted.has(code)).length;
+      if (job.done) commit(latest);
+      const time = new Date().toLocaleString();
+      const summary = '本机保存 ' + job.done + ' 份履约历史。' +
+        (wanted.size ? '未找到 ' + wanted.size + ' 个 UPC，保留原记录。未找到不等于未绑定。' : '') +
+        (gaps ? '仍有 ' + gaps + ' 个 UPC 未覆盖收货日，请复核。' : '');
+      rememberPage(job.lastPage, {
+        kind: 'commits', month, evidence: evidence(latest), remaining: JSON.stringify(remaining), time, summary,
+      });
+      say('原站查询于 ' + time + ' · ' + summary);
+    });
   }
   function parseRow(r, kind) {
     const id = r.ID;
@@ -1071,14 +1335,20 @@
                 'TOTAL PRICE',
                 'EXT TOTAL',
               ];
+    let result;
     for (const table of document.querySelectorAll('table')) {
       if (!table.offsetWidth || !table.rows.length) continue;
       const headers = Array.from(table.rows[0].cells, (c) => text(c.innerText).toUpperCase());
       if (!fields.every((k) => headers.includes(k))) continue;
-      const next = [...document.querySelectorAll('button[aria-label="Next"]')].find((b) => b.offsetWidth);
+      if (result || fields.some((k) => headers.indexOf(k) !== headers.lastIndexOf(k)))
+        fail('当前有多个候选表格或重复列，无法确认读取范围');
+      const pagers = [...document.querySelectorAll('button[aria-label="Next"]')].filter((b) => b.offsetWidth);
+      if (pagers.length > 1) fail('当前有多个分页控件，无法确认读取范围');
+      const next = pagers[0];
       const m = next?.parentElement.innerText.match(/([\d,]+)\s*-\s*([\d,]+)\s+of\s+([\d,]+)/i);
       if (!m) return;
       const [start, end, total] = m.slice(1).map((s) => Number(s.replaceAll(',', '')));
+      if (![start, end, total].every(positive) || start > end || end > total) return;
       const nodes = Array.from(table.rows)
         .slice(1)
         .filter((row) => row.cells.length === headers.length);
@@ -1093,7 +1363,8 @@
         return values;
       });
       if (rows.length !== end - start + 1 || !total) return;
-      return {
+      result = {
+        table,
         start,
         end,
         total,
@@ -1103,8 +1374,10 @@
         first: next.parentElement.querySelector('button[aria-label="First"]'),
       };
     }
+    return result;
   }
   async function scan(kind, progress, visit) {
+    checkModRead();
     let p = page(kind);
     if (!p)
       fail(
@@ -1120,15 +1393,22 @@
       );
     const all = new Map(),
       count = p.total;
+    if (modRead && !visit) modRead.total = count;
     async function move(button, start, previous) {
-      if (!button || button.disabled) fail('无法翻页');
+      checkModRead();
+      if (!button || button.disabled || button.isConnected === false) fail('无法翻页');
       button.click();
       let last = '';
       for (let i = 0; i < 60; i++) {
-        await new Promise((resolve) => setTimeout(resolve, 250));
+        checkModRead();
+        await delay(250);
+        checkModRead();
         const x = page(kind);
-        if (!x || x.start !== start || x.rows[0].ID === previous) continue;
-        if (x.total !== count) fail('分页总数发生变化，请重新同步');
+        if (x && x.total !== count) fail('分页总数发生变化，请重新同步');
+        if (!x || x.start !== start || x.rows[0].ID === previous) {
+          last = '';
+          continue;
+        }
         const hash = JSON.stringify(x.rows);
         if (last === hash) return x;
         last = hash;
@@ -1137,16 +1417,43 @@
     }
     if (p.start !== 1) p = await move(p.first, 1, p.rows[0].ID);
     while (true) {
+      checkModRead();
+      if (modRead) modRead.lastPage = p;
       for (const [i, row] of p.rows.entries()) {
+        if (modRead && !visit) modRead.attempted++;
         const r = parseRow(row, kind);
         if (all.has(r.id)) fail('分页记录重复，请重试');
         all.set(r.id, r);
+        if (modRead && !visit) modRead.done++;
         if (visit && (await visit(p.nodes[i], row))) return [...all.values()];
       }
       progress('已读取 ' + all.size + ' / ' + count + '，请勿切换页面');
       if (all.size === count) return [...all.values()];
       p = await move(p.next, all.size + 1, p.rows[0].ID);
     }
+  }
+  async function syncModTable(kind, refresh) {
+    return withModRead(async (job) => {
+      const before = load(), when = kind + 'At';
+      const p = page(kind), stamp = p && recentMod.get(p.table);
+      if (!refresh && samePage(p, stamp) && stamp.kind === kind && stamp.time === before[when] &&
+          stamp.evidence === JSON.stringify(before[kind])) {
+        say('复用本机完整快照 · ' + before[kind].length + ' 条 · 原采集时间 ' + stamp.time +
+          '。本次未翻页，不代表实时结果。需要更新时请勾选「本次重新读取」。');
+        return;
+      }
+      const rows = await scan(kind, say);
+      checkModRead();
+      const db = load(), ids = new Set(rows.map((r) => r.id));
+      if (db[when] !== before[when] || JSON.stringify(db[kind]) !== JSON.stringify(before[kind]))
+        fail('本机记录已在其他窗口变更，请核对后再同步');
+      if ((db[kind] || []).some((r) => !ids.has(r.id)))
+        fail('缺少上次记录，请清除筛选并核实范围');
+      const time = new Date().toLocaleString();
+      commit({ ...db, [kind]: rows, [when]: time });
+      rememberPage(job.lastPage, { kind, time, evidence: JSON.stringify(rows) });
+      say('原站读取 ' + rows.length + ' 条 · 浏览器采集于 ' + time + ' · 当前范围全部分页已保存。');
+    });
   }
   // Offline tracking reconciliation.
   function group(rows, key) {
@@ -1273,8 +1580,10 @@
   panel.hidden = true;
   const header = el(panel, 'header');
   el(header, 'strong', amazon ? 'Amazon · 包裹采集' : 'MaxOutDeals · 收货对账');
-  el(header, 'small', '本地数据 · v1.3.0');
+  el(header, 'small', '本地数据 · v1.3.1');
   el(header, 'button', '关闭').onclick = () => {
+    if (modRead) stopModRead('已关闭面板，中止读取');
+    if (amazon && busy) stopAmazon();
     panel.hidden = true;
     open.hidden = false;
   };
@@ -1335,36 +1644,69 @@
   alias.value = GM_getValue('mod-source', '');
   alias.hidden = !amazon;
   if (amazon) {
+    const stop = el(header, 'button', '中止读取');
+    stop.hidden = true;
+    stop.onclick = () => { stopAmazon(); stop.disabled = true; };
+    globalThis.window?.addEventListener('pagehide', () => {
+      stopAmazon(false);
+      amazonReads.delete(document);
+      amazonPageRevision++;
+    });
     hint.textContent =
-      '只读取当前已加载页面。导出含标准化收货地址，包含其他目的地。每个隔离浏览器使用唯一且固定的别名，翻页后再次采集。导出文件含订单明细，请私下保管。';
-    action(
-      '采集当前页',
-      async () => {
-        const source = alias.value.trim();
-        if (load().packs.some((p) => p.source === source) && source !== GM_getValue('mod-source', ''))
-          fail('别名已存在，请确认来源');
-        const { incoming, errors, pending, cancelled } = await extract(source, say);
+      '仅采集当前页。同一来源和页面在 2 分钟内复用成功结果，重新读取可更新。每个隔离浏览器使用唯一且固定的别名。导出文件含订单明细及标准化收货地址，请私下保管。';
+    // Only a summary and digests live here. Reuse the existing ledger without
+    // keeping a second copy of destinations or writing a new collection time.
+    const savedScope = (source, db) => amazonDigest([
+      db.packs.filter(p => p.source === source),
+      (db.pending || []).filter(p => p.source === source),
+    ]);
+    async function collectAmazon(force) {
+      const source = alias.value.trim();
+      if (load().packs.some(p => p.source === source) && source !== GM_getValue('mod-source', ''))
+        fail('别名已存在，请确认来源');
+      alias.disabled = true;
+      amazonStopped = false;
+      stop.hidden = false;
+      stop.disabled = false;
+      try {
+        const plan = amazonPlan(source);
+        const key = plan.restricted ? '' : await amazonScope(plan.links, source, [
+          plan.pending, plan.cancelled, plan.links[0]?.current ? shippingAddress(document) : '',
+        ]);
+        const previous = amazonRecent(key);
+        if (!force && previous && !plan.errors.length && previous.saved === await savedScope(source, load())) {
+          plan.guard();
+          say('已复用 ' + previous.time + ' 的采集结果，未发起新请求。' + previous.summary);
+          return;
+        }
+        amazonReads.delete(document);
+        const { incoming, errors, pending, cancelled } = await extract(source, say, plan);
         const db = load();
         if (incoming.length || pending.length) {
           const packs = merge(db.packs, incoming);
           commit({ ...db, packs, pending: mergePending(db.pending, pending) });
           GM_setValue('mod-source', source);
         }
-        say(
-          '本页保存 ' +
-            incoming.length +
-            ' 个包裹 · 待补物流 ' +
-            pendingCount(pending) +
-            ' · 跳过取消 ' +
-            cancelled +
-            ' 单 · 未读取 ' +
-            errors.length +
-            ' 条 ' +
-            errors.join(' / '),
-        );
-      },
-      true,
-    );
+        const summary = '本页完成 ' + incoming.length + ' 个包裹 · 待补物流 ' + pendingCount(pending) +
+          ' · 跳过取消 ' + cancelled + ' 单' + (errors.length ? ' · ' + errors.join(' / ') : '');
+        const at = Date.now();
+        const time = new Date(at).toLocaleTimeString('zh-CN', { hour12: false });
+        if (key && !errors.length) {
+          const saved = await savedScope(source, load());
+          if (saved) amazonReads.set(document, { key, at, saved, time, summary });
+        }
+        say('采集时间 ' + time + ' · ' + summary);
+      } catch (error) {
+        amazonReads.delete(document);
+        if (error instanceof AmazonReadStop) say('登录、验证、访问限制或页面发生变化，已停止，请在 Amazon 核查。');
+        else throw error;
+      } finally {
+        alias.disabled = false;
+        stop.hidden = true;
+      }
+    }
+    action('采集当前页', () => collectAmazon(false), true);
+    action('重新读取当前页', () => collectAmazon(true));
     action('导出此来源', () => {
       const source = alias.value.trim(),
         packs = load().packs.filter((p) => p.source === source);
@@ -1376,7 +1718,44 @@
     });
   } else {
     hint.textContent =
-      '在 Deals → Locations 清除筛选并同步仓库地址。在 Receiving Analytics → Received Items 同步收货，在 Order Management → Tracking 同步报单。切到 Commit 核价选择月份，在 Commitments → View 读取实际 GROUP。';
+      '清除筛选后，在 Locations 同步仓库，在 Received Items 同步收货，在 Tracking 同步报单。Commit 核价按月读取 View 历史。当前页面 2 分钟内可复用本机结果，正式报单前请到原站复核。';
+    // Invalidate transient reuse on navigation, account changes and native filter edits.
+    const changedScope = (event) => {
+      if (event?.target !== host) stopModRead('页面或筛选范围已改变，已停止读取');
+    };
+    document.addEventListener('input', changedScope, true);
+    document.addEventListener('change', changedScope, true);
+    document.addEventListener('click', (event) => {
+      // Native selectors and account menus can change SPA scope without an input event.
+      if (event.isTrusted && event.target.closest?.('a,button,md-select,[role="button"],[role="option"],[role="menuitem"]'))
+        changedScope(event);
+    }, true);
+    document.addEventListener('visibilitychange', () => { if (document.hidden) changedScope(); });
+    for (const event of ['pagehide', 'popstate', 'hashchange'])
+      globalThis.addEventListener?.(event, changedScope);
+    const forceLabel = el(tools, 'label'), force = el(forceLabel, 'input');
+    force.type = 'checkbox';
+    forceLabel.append(' 本次重新读取');
+    const stop = el(header, 'button', '中止读取');
+    stop.hidden = true;
+    stop.onclick = () => {
+      stopModRead();
+      stop.disabled = true;
+      say('正在中止，未完成的读取不会覆盖本机快照。');
+    };
+    async function readMod(fn, refresh = false) {
+      stop.disabled = false;
+      stop.hidden = false;
+      const reload = refresh || force.checked;
+      force.checked = false;
+      force.disabled = true;
+      try {
+        await fn(reload);
+      } finally {
+        force.disabled = false;
+        stop.hidden = true;
+      }
+    }
     const file = el(tools, 'input');
     file.type = 'file';
     file.multiple = true;
@@ -1420,19 +1799,7 @@
       ['lines', '同步收货'],
       ['orders', '同步报单'],
     ]) {
-      action(
-        label,
-        async () => {
-          const rows = await scan(kind, say),
-            db = load(),
-            ids = new Set(rows.map((r) => r.id));
-          if ((db[kind] || []).some((r) => !ids.has(r.id)))
-            fail('缺少上次记录，请清除筛选并核实范围。原快照保留');
-          commit({ ...db, [kind]: rows, [kind + 'At']: new Date().toLocaleString() });
-          say('同步完成 · ' + rows.length + ' 条，范围为当前筛选下全部分页');
-        },
-        kind === 'lines',
-      );
+      action(label, () => readMod((refresh) => syncModTable(kind, refresh)), kind === 'lines');
     }
     action('同步 Commit', async () => {
       if (prices.value !== 'pricing') {
@@ -1440,11 +1807,11 @@
         say('请选择收货月份后再点同步 Commit');
         return;
       }
-      await syncPrices(month.value, false);
+      await readMod((refresh) => syncPrices(month.value, refresh));
     });
     action('刷新所选月历史', async () => {
       if (prices.value !== 'pricing' || !month.value) fail('请在 Commit 核价中选择具体月份');
-      await syncPrices(month.value, true);
+      await readMod((refresh) => syncPrices(month.value, refresh), true);
     });
     action('记录当前 Deal', () => {
       const deal = parseDeal(location.pathname, document.body.innerText),

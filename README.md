@@ -1,6 +1,10 @@
 # Amazon Tracking Assistant
 
-## MOD 对账助手 1.3.0
+本仓库只维护 Amazon 提取、MOD 对账和 [MOD 原站辅助](apps/desktop/mod-assist.user.js) 三份独立油猴脚本及其文档和测试。客户端与 Chrome 扩展单独维护。使用本地脚本请核对管理器中实际版本。
+
+## MOD 对账助手 1.3.1
+
+同一页面、来源和范围内优先复用两分钟内的成功结果。需要复查时可勾选「本次重新读取」，或在 Amazon 页面选择「重新读取当前页」。中止、验证或分页失败时不以半份记录覆盖原快照。切换浏览器环境时请核实来源别名。
 
 [安装或更新独立油猴脚本](https://raw.githubusercontent.com/eldridgechen/amazonTrack/main/mod-reconcile.user.js) · [使用说明](docs/05-MOD对账助手.md)
 
@@ -8,9 +12,17 @@
 
 升级时保留同名脚本及本地缓存。请勿把导出的订单、物流和核价 JSON 提交到仓库。
 
+## MOD 原站辅助 0.2.1
+
+可选安装。打开单个 MOD Deal，按需选择「复制整个 Deal」或「复制含仓库的 Deal」，复核每款商品的 UPC、链接和仓库单元。脚本可定位数量或报单位置，点击及提交由本人在原站完成。无需安装其它脚本。
+
 ## Amazon 订单整理助手
 
 [安装或更新 Amazon 物流号与包裹商品金额助手](https://raw.githubusercontent.com/eldridgechen/amazonTrack/main/amazon-tracking-assistant.user.js)
+
+### 1.2.10 减少重复读取
+
+已打开的物流页直接从专用字段读取。当前标签页内的同一脚本串行读取物流和订单详情，两次请求的开始时间至少相隔一秒。两分钟内同页同范围可复用成功结果，显示原采集时间。需要新数据时选择「立即重新读取」。可手工中止。遇到登录、验证、访问限制或页面变化即停止，未尝试的页面单独计数，未知价格保持待识别。
 
 ### 1.2.9 修复物流链接超过 80 个时漏取
 
@@ -64,6 +76,10 @@ The script only reads pages with same-origin authenticated `fetch` requests. It 
 - [竞品与工作流调研](docs/02-竞品与工作流调研.md)：公开证据、推断与待确认事项。
 - [产品需求文档（PRD）](docs/03-产品需求文档.md)：目标、功能优先级、规则、验收与路线图。
 - [技术与交互设计](docs/04-技术与交互设计.md)：页面、数据模型、架构、可靠性、集成和安全。
+
+## 本地检查
+
+使用已有开发依赖执行 npm run check 和 npm test。合成测试覆盖物流号后缀、拆分合包、商品短名与金额、同页复用、请求间隔与中止、仓库地址和 MOD 核价。脚本不会在不同指纹浏览器间共享会话或同步缓存。请在原站复核当次登录账号、最新状态和提交回执。
 
 ## Scope and verification
 

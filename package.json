@@ -2,8 +2,8 @@
   "name": "amazon-tracking-assistant",
   "private": true,
   "scripts": {
-    "test": "node tests/critical-parsing.test.js && node tests/item-parsing.test.js && node --test tests/mod-reconcile.test.js",
-    "check": "node --check amazon-tracking-assistant.user.js && node --check mod-reconcile.user.js"
+    "test": "node tests/critical-parsing.test.js && node tests/item-parsing.test.js && node --test tests/mod-reconcile.test.js tests/amazon-reading.test.js tests/mod-reading.test.js",
+    "check": "node --check amazon-tracking-assistant.user.js && node --check mod-reconcile.user.js && node --check apps/desktop/mod-assist.user.js"
   },
   "devDependencies": {
     "linkedom": "0.18.12"

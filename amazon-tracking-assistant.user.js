@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Amazon 物流号与包裹商品金额助手
 // @namespace    https://github.com/eldridgechen/amazonTrack
-// @version      1.2.9
+// @version      1.2.10
 // @description  从 Amazon 物流详情页精确读取运单号，提供本地复核、导出与报单状态工作台。
 // @match        https://www.amazon.com/your-orders/*
 // @match        https://www.amazon.com/gp/css/order-history*
@@ -19,7 +19,7 @@
   const BUTTON_ID = 'amazon-tracking-assistant-button';
   const PANEL_ID = 'amazon-tracking-assistant-panel';
   const STORAGE_KEY = 'amazon-tracking-assistant-submissions-v1';
-  const SCRIPT_VERSION = '1.2.9';
+  const SCRIPT_VERSION = '1.2.10';
   const ORDER_RE = /\b\d{3}-\d{7}-\d{7}\b/g;
 
   const text = value => String(value || '').replace(/\s+/g, ' ').trim();
@@ -29,7 +29,12 @@
   const LANGUAGE_KEY = 'amazon-tracking-assistant-language-v1';
   const MESSAGES = {
     en: {
-      extract: 'Extract packages & amounts', extracting: 'Reading package pages…', again: 'Extract again',
+      extract: 'Extract packages & amounts', extracting: 'Reading package pages…', again: 'View packages & amounts',
+      refresh: 'Read again now', previous: 'View previous successful read',
+      cancelRead: 'Stop reading', cancelled: 'Stopped by you. Completed {count} packages. Not attempted: {remaining} package pages.',
+      captured: 'Read at {time}. Successful results can be reused on this page for 2 minutes.',
+      reused: 'Reused the read from {time}. No new requests. Use Read again now to check for changes.',
+      stopped: 'Stopped for sign-in, verification, a limit, interruption or page change. Completed {count} packages. Not attempted: {remaining} package pages. Check Amazon before reading again.',
       title: 'Amazon Package Workbench', close: 'Close', language: 'Language', system: 'System language',
       overview: 'Read {visited} of {total} candidate package pages; found {count} tracking numbers; {errors} errors.',
       warning: 'Tracking numbers come only from .pt-delivery-card-trackingId. Review means fallback order association. Submitted (local) is not a platform receipt.',
@@ -45,7 +50,12 @@
       diagPolicy: 'Policy: dedicated tracking field only; no whole-page guesses for order associations.'
     },
     'zh-CN': {
-      extract: '提取物流号及商品金额', extracting: '正在读取物流页…', again: '重新提取物流号',
+      extract: '提取物流号及商品金额', extracting: '正在读取物流页…', again: '查看物流号及商品金额',
+      refresh: '立即重新读取', previous: '查看上次成功结果',
+      cancelRead: '中止读取', cancelled: '已手动中止。已完成 {count} 个包裹，未尝试 {remaining} 个物流页。',
+      captured: '本次读取时间 {time}。同页成功结果可在 2 分钟内复用。',
+      reused: '已复用 {time} 的读取结果，未发起新请求。如需核实变化，请点“立即重新读取”。',
+      stopped: '登录、验证、访问限制、读取中断或页面变化，已停止。已完成 {count} 个包裹，未尝试 {remaining} 个物流页。请先在 Amazon 核对，再手动读取。',
       title: 'Amazon 物流工作台', close: '关闭', language: '语言', system: '跟随系统',
       overview: '候选物流页 {total} 个，成功读取 {visited} 个，识别 {count} 个单号；异常 {errors} 个。',
       warning: '仅从 .pt-delivery-card-trackingId 读取单号。“待复核”表示订单卡回退关联；“已报单（本地）”不是平台成功回执。',
@@ -61,7 +71,12 @@
       diagPolicy: '数据策略：仅从专用字段读取物流号；页面全文不用于推测订单关联。'
     },
     'zh-TW': {
-      extract: '擷取物流號及商品金額', extracting: '正在讀取物流頁…', again: '重新擷取物流號',
+      extract: '擷取物流號及商品金額', extracting: '正在讀取物流頁…', again: '查看物流號及商品金額',
+      refresh: '立即重新讀取', previous: '查看上次成功結果',
+      cancelRead: '中止讀取', cancelled: '已手動中止。已完成 {count} 個包裹，未嘗試 {remaining} 個物流頁。',
+      captured: '本次讀取時間 {time}。同頁成功結果可在 2 分鐘內重複使用。',
+      reused: '已重複使用 {time} 的讀取結果，未發出新請求。如需核實變化，請按「立即重新讀取」。',
+      stopped: '登入、驗證、存取限制、讀取中斷或頁面變更，已停止。已完成 {count} 個包裹，未嘗試 {remaining} 個物流頁。請先在 Amazon 核對，再手動讀取。',
       title: 'Amazon 物流工作台', close: '關閉', language: '語言', system: '跟隨系統',
       overview: '候選物流頁 {total} 個，成功讀取 {visited} 個，識別 {count} 個單號；異常 {errors} 個。',
       warning: '僅從 .pt-delivery-card-trackingId 讀取單號。「待複核」表示訂單卡回退關聯；「已報單（本機）」不是平台成功回執。',
@@ -410,7 +425,8 @@
       // pooled; differing prices must remain unresolved, never averaged or picked first.
       const priceSet = new Set(candidates.map(p => p.price));
       const product = candidates.length && priceSet.size === 1 ? candidates[0] : null;
-      const item = { ...pkg, name: pkg.name || product?.name || '', price: null };
+      const titles = unique(candidates.map(p => p.name));
+      const item = { ...pkg, name: pkg.name || (titles.length === 1 ? titles[0] : ''), price: null };
       const validQty = Number.isSafeInteger(pkg.quantity) && pkg.quantity > 0;
       const identity = pkg.asin ? `asin:${pkg.asin}` : `image:${pkg.key}`;
       const consumed = (used.get(identity) || 0) + (validQty ? pkg.quantity : 0);
@@ -422,30 +438,145 @@
     });
     return { items, amount: complete ? cents / 100 : null, state: complete ? '已确认' : '待识别' };
   }
-  async function fetchDocument(url) {
-    const response = await fetch(url, { credentials: 'include', redirect: 'follow' });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    if (!sameOrigin(response.url || url) || /(?:signin|captcha)/i.test(response.url || '')) throw new Error(t('failed'));
-    return new DOMParser().parseFromString(await response.text(), 'text/html');
+  // Per userscript and document, never shared via localStorage or GM storage.
+  const amazonReads = new WeakMap();
+  const amazonReuseMs = 120000;
+  let amazonPageRevision = 0;
+  // One queue for both kinds of request in this userscript and document.
+  // A local pacing choice, not a guarantee about the site's limits.
+  const amazonInterval = 1000;
+  let nextAmazonRequest = 0, amazonStopped = false, inFlight;
+  function stopAmazon(manual = true) {
+    amazonStopped = manual;
+    inFlight?.abort();
   }
-  async function resolveAmount(doc, orderCache = new Map()) {
+  class AmazonReadStop extends Error {}
+  class AmazonPageError extends Error {}
+
+  function amazonAccount(doc = document) {
+    return text(doc.querySelector('#nav-link-accountList-nav-line-1,#nav-link-accountList .nav-line-1')?.textContent);
+  }
+
+  const amazonBlockedPath = /(?:signin|sign-in|login|captcha|checkpoint|challenge|\/ap\/(?:cvf|mfa)|\/ax\/claim\/verify)/i;
+  function amazonRestricted(doc) {
+    if (doc === document && amazonBlockedPath.test(location.pathname)) return true;
+    const account = amazonAccount(doc);
+    if (/^(?:hello,?\s*)?(?:sign[ -]?in|log[ -]?in|登录|登入)$/i.test(account)) return true;
+    if (doc !== document && account && amazonAccount() && account !== amazonAccount()) return true;
+    if (doc.querySelector(
+      '#captchacharacters,#auth-captcha-image,#ap_password,#ap_email,#authportal-main-section,#auth-mfa-form,' +
+      'form[name="signIn"],form[action*="signin"],form[action*="validateCaptcha"],' +
+      'form[action*="checkpoint"],form[action*="captcha"],input[name="cvf_captcha_input"]',
+    )) return true;
+    const challenge = /^(?:amazon(?:\.com)?\s*[:–-]?\s*)?(?:sign[ -]?in|robot check|captcha|security check|verify (?:your identity|you are human)|authentication required|too many requests|service unavailable|access denied|rate limit exceeded|登录|登入|请完成验证|請完成驗證)(?=\s|$|[.:!：])/i;
+    for (const heading of doc.querySelectorAll('title,h1,h2,h3,h4')) {
+      if (challenge.test(text(heading.textContent))) return true;
+    }
+    const human = /(?:sorry,?\s*)?we (?:just )?need to make sure you['’]re not a robot|enter the characters you see (?:below|in this image)|automated access to amazon data|click the button below to continue shopping|too many requests|rate limit exceeded|please verify (?:that )?you are (?:a )?human|请输入图中显示的字符|請輸入圖中顯示的字元/i;
+    for (const p of doc.querySelectorAll('p,body > div,body > span,body')) {
+      if (p.tagName === 'P' && human.test(text(p.textContent))) return true;
+      if ([...p.childNodes].some(n => n.nodeType === 3 && human.test(n.data))) return true;
+    }
+    return false;
+  }
+
+  function amazonLinks() {
+    const tracker = /\/progress-tracker(?:\/|$)/i.test(location.pathname);
+    const id = tracker && trackingFromDeliveryCard(document);
+    if (id && /^[A-Z0-9-]{8,50}$/.test(id) && /\d/.test(id))
+      return [{ url: location.href, fallbackOrder: '', current: true }];
+    return packageLinks();
+  }
+
+  // The URL and account label only participate in a transient digest. Keep no
+  // request parameters, account names, shipping addresses or HTML in the cache key.
+  async function amazonDigest(value) {
+    if (!globalThis.crypto?.subtle || typeof TextEncoder === 'undefined') return '';
+    try {
+      const bytes = new TextEncoder().encode(JSON.stringify(value));
+      return new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)).join('.');
+    } catch (_) {
+      return ''; // No reliable key, so no reuse.
+    }
+  }
+
+  function amazonScope(links, source = '', extra = null) {
+    return amazonDigest([
+      source, amazonPageRevision, location.href, amazonAccount(), links, extra,
+      links[0]?.current ? [trackingFromDeliveryCard(document), [...packageOrderLinks(document)], packageItems(document)] : null,
+    ]);
+  }
+
+  function amazonRecent(key) {
+    const last = amazonReads.get(document);
+    const age = last && Date.now() - last.at;
+    if (key && last?.key === key && age >= 0 && age < amazonReuseMs) return last;
+    amazonReads.delete(document);
+    return null;
+  }
+
+  function amazonGuard() {
+    const page = document, path = location.href, account = amazonAccount(), revision = amazonPageRevision;
+    return () => {
+      if (amazonStopped || page !== document || path !== location.href || revision !== amazonPageRevision ||
+          account !== amazonAccount() || amazonRestricted(document))
+        throw new AmazonReadStop();
+    };
+  }
+
+  async function fetchDocument(url, guard = () => {}, started) {
+    guard();
+    try {
+      const wait = Math.min(amazonInterval, nextAmazonRequest - Date.now());
+      if (wait > 0) await new Promise(resolve => setTimeout(resolve, wait));
+      guard();
+      inFlight = globalThis.AbortController ? new AbortController() : null;
+      nextAmazonRequest = Date.now() + amazonInterval;
+      started?.();
+      const response = await fetch(url, { credentials: 'include', redirect: 'follow', signal: inFlight?.signal });
+      guard();
+      const target = absoluteUrl(response.url || url);
+      if (!target || target.origin !== location.origin ||
+          amazonBlockedPath.test(target.pathname) ||
+          [401, 403, 408, 429, 503].includes(response.status) || response.status >= 500)
+        throw new AmazonReadStop();
+      const doc = new DOMParser().parseFromString(await response.text(), 'text/html');
+      guard();
+      if (amazonRestricted(doc)) throw new AmazonReadStop();
+      if (!response.ok) throw new AmazonPageError('HTTP ' + Number(response.status));
+      return doc;
+    } catch (error) {
+      if (error instanceof AmazonPageError) throw error;
+      throw new AmazonReadStop(); // Network interruptions and error strings must not leak the URL.
+    } finally {
+      inFlight = null;
+    }
+  }
+  async function resolveAmount(doc, orderCache = new Map(), guard) {
     const packages = packageItems(doc), products = [];
     const orderDiagnostics = [];
     let failed = false;
     for (const [id, url] of packageOrderLinks(doc)) {
       try {
         if (!orderCache.has(id)) {
-          const orderDoc = await fetchDocument(url);
+          const orderDoc = await fetchDocument(url, guard);
           const parsed = orderItems(orderDoc, id);
           const productImageLinks = [...orderDoc.querySelectorAll(PRODUCT_LINK)].filter(a => a.querySelector('img')).length;
           orderCache.set(id, { parsed, productImageLinks });
         }
+        if (orderCache.get(id).failure) throw orderCache.get(id).failure;
         const { parsed, productImageLinks } = orderCache.get(id);
         products.push(...parsed);
         orderDiagnostics.push({ itemCount: parsed.length, items: parsed.map(p => ({
           hasName: !!p.name, quantity: p.quantity, hasPrice: Number.isFinite(p.price)
         })), productImageLinks });
-      } catch (_) { failed = true; orderDiagnostics.push({ failed: true }); }
+      } catch (error) {
+        if (error instanceof AmazonReadStop) throw error;
+        failed = true;
+        const failure = error instanceof AmazonPageError ? error : new AmazonPageError();
+        orderCache.set(id, { failure });
+        orderDiagnostics.push({ failed: true, reason: failure.message });
+      }
     }
     const result = reconcileItems(packages, products);
     return { ...result, ...(failed ? { amount: null, state: '待识别' } : {}), orderDiagnostics };
@@ -494,44 +625,81 @@
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
-  async function runExtraction() {
-    const button = document.getElementById(BUTTON_ID);
-    button.disabled = true;
-    extractionState = 'extracting'; updateButton();
-    const links = packageLinks();
+  async function runExtraction(force = false) {
+    if (extractionState === 'extracting') return;
+    amazonStopped = false;
+    extractionState = 'extracting';
+    updateButton();
+    try {
+      await readPackages(force);
+    } finally {
+      extractionState = 'again';
+      updateButton();
+    }
+  }
+
+  async function readPackages(force) {
+    let links = [];
     const byTracking = new Map();
     const orderCache = new Map();
-    let visited = 0;
-    let missingTrackingField = 0;
-    const errors = [];
-    const diagnostics = [];
-    for (const link of links) {
-      try {
-        const doc = await fetchDocument(link.url);
-        visited += 1;
-        diagnostics.push({ page: visited, ...itemDiagnostics(doc) });
-        const tracking = trackingFromDeliveryCard(doc);
-        if (!tracking) { missingTrackingField += 1; continue; }
-        const orderResult = packageOrders(doc, link.fallbackOrder);
-        const value = await resolveAmount(doc, orderCache);
-        diagnostics[diagnostics.length - 1].orders = value.orderDiagnostics;
-        byTracking.set(tracking, mergePackageRow(byTracking.get(tracking), {
-          tracking, orders: orderResult.ids, orderConfidence: orderResult.confidence, ...value
-        }));
-      } catch (error) {
-        errors.push(error?.message || t('failed'));
+    let visited = 0, attempted = 0, missingTrackingField = 0;
+    const errors = [], diagnostics = [];
+    let key = '', stopped = false, incomplete = false;
+    try {
+      const guard = amazonGuard();
+      links = amazonLinks();
+      guard();
+      key = await amazonScope(links);
+      guard();
+      const recent = amazonRecent(key);
+      if (force !== true && recent) {
+        showPanel(recent.rows, { ...recent.summary, reused: true });
+        return;
       }
+      for (const link of links) {
+        guard();
+        try {
+          const doc = link.current ? document : await fetchDocument(link.url, guard, () => { attempted++; });
+          if (link.current) attempted++;
+          visited++;
+          diagnostics.push({ page: visited, ...itemDiagnostics(doc) });
+          const tracking = trackingFromDeliveryCard(doc);
+          if (!tracking) { missingTrackingField++; continue; }
+          const orderResult = packageOrders(doc, link.fallbackOrder);
+          const value = await resolveAmount(doc, orderCache, guard);
+          guard();
+          diagnostics[diagnostics.length - 1].orders = value.orderDiagnostics;
+          if (value.orderDiagnostics.length && (value.amount === null || value.orderDiagnostics.some(item => !item.itemCount)))
+            incomplete = true;
+          for (const item of value.orderDiagnostics) {
+            if (item.failed) errors.push(item.reason || t('failed'));
+          }
+          byTracking.set(tracking, mergePackageRow(byTracking.get(tracking), {
+            tracking, orders: orderResult.ids, orderConfidence: orderResult.confidence, ...value
+          }));
+        } catch (error) {
+          if (error instanceof AmazonReadStop) throw error;
+          errors.push(error instanceof AmazonPageError ? error.message : t('failed'));
+        }
+      }
+    } catch (_) {
+      stopped = true;
     }
-    showPanel([...byTracking.values()], {
-      candidateLinks: links.length,
-      visited,
-      missingTrackingField,
-      errors,
-      diagnostics,
-      orderCards: findOrderCards().length
-    });
-    button.disabled = false;
-    extractionState = 'again'; updateButton();
+    const rows = [...byTracking.values()];
+    const previous = amazonRecent(key);
+    const summary = {
+      candidateLinks: links.length, visited, missingTrackingField, errors, diagnostics,
+      orderCards: findOrderCards().length, at: Date.now(), stopped, cancelled: amazonStopped,
+      remaining: links.length - attempted,
+    };
+    // Never combine partial results or reuse a failed read automatically.
+    if (!stopped && !incomplete && key && rows.length && !errors.length && !missingTrackingField) {
+      amazonReads.set(document, { key, at: summary.at, rows, summary });
+    } else {
+      amazonReads.delete(document);
+      if (previous && key === await amazonScope(amazonLinks())) summary.previous = previous;
+    }
+    showPanel(rows, summary);
   }
 
   async function copy(value) {
@@ -560,8 +728,29 @@
       }
       languages.onchange = () => setLanguage(languages.value); languageLabel.append(languages);
       const close = make('button', t('close')); close.onclick = () => { refreshPanel = null; panel.remove(); };
-      header.append(make('strong', `${t('title')} ${SCRIPT_VERSION}`), languageLabel, close); panel.append(header);
+      const refresh = make('button', t('refresh'));
+      refresh.id = 'amazon-tracking-assistant-refresh';
+      refresh.disabled = extractionState === 'extracting';
+      refresh.onclick = () => runExtraction(true);
+      header.append(make('strong', `${t('title')} ${SCRIPT_VERSION}`), languageLabel, refresh);
+      if (summary.previous) {
+        const previous = make('button', t('previous'));
+        previous.onclick = async () => {
+          if (summary.previous.key !== await amazonScope(amazonLinks())) return;
+          showPanel(summary.previous.rows, { ...summary.previous.summary, reused: true });
+        };
+        header.append(previous);
+      }
+      header.append(close); panel.append(header);
       panel.append(make('p', t('overview', { total: summary.candidateLinks, visited: summary.visited, count: rows.length, errors: summary.errors.length })));
+      if (summary.at) panel.append(make('p', t(summary.reused ? 'reused' : 'captured', {
+        time: new Date(summary.at).toLocaleTimeString(locale(), { hour12: false })
+      })));
+      if (summary.stopped) {
+        const stop = make('p', t(summary.cancelled ? 'cancelled' : 'stopped', { count: rows.length, remaining: summary.remaining }));
+        stop.setAttribute('role', 'alert');
+        panel.append(stop);
+      }
       const warning = make('p', t('warning')); warning.style.color = '#8a4b00'; panel.append(warning, make('p', t('groupingHelp')), make('p', t('amountHelp')));
       const controls = make('div'); Object.assign(controls.style, { display: 'flex', gap: '8px', flexWrap: 'wrap', marginBottom: '8px' });
       const filter = make('input'); filter.dataset.role = 'filter'; filter.placeholder = t('filter'); filter.setAttribute('aria-label', t('filter')); filter.value = query;
@@ -617,14 +806,40 @@
     };
     refreshPanel = render; render();
   }
-  function updateButton() { const button = document.getElementById(BUTTON_ID); if (button) button.textContent = t(extractionState); }
+  function updateButton() {
+    const button = document.getElementById(BUTTON_ID);
+    if (button) { button.textContent = t(extractionState); button.disabled = extractionState === 'extracting'; }
+    const refresh = document.getElementById('amazon-tracking-assistant-refresh');
+    if (refresh) refresh.disabled = extractionState === 'extracting';
+    const stop = document.getElementById(BUTTON_ID + '-stop');
+    if (stop) {
+      stop.textContent = t('cancelRead');
+      stop.hidden = extractionState !== 'extracting';
+      stop.disabled = amazonStopped;
+    }
+  }
   function addButton() {
     if (document.getElementById(BUTTON_ID)) return;
-    const button = document.createElement('button'); button.id = BUTTON_ID; button.textContent = t(extractionState); button.onclick = runExtraction;
+    const button = document.createElement('button'); button.id = BUTTON_ID; button.textContent = t(extractionState); button.onclick = () => runExtraction();
     Object.assign(button.style, { position: 'fixed', right: '18px', bottom: '18px', zIndex: 999999, padding: '12px 16px', background: '#1768ac', color: '#fff', border: 0, borderRadius: '8px', cursor: 'pointer' });
     document.body.append(button);
+    if (!document.getElementById(BUTTON_ID + '-stop')) {
+      const stop = document.createElement('button');
+      stop.id = BUTTON_ID + '-stop';
+      stop.onclick = () => { stopAmazon(); updateButton(); };
+      Object.assign(stop.style, { position: 'fixed', right: '220px', bottom: '18px', zIndex: 1000000, padding: '12px', background: '#fff', border: '1px solid #aaa', borderRadius: '8px', cursor: 'pointer' });
+      document.body.append(stop);
+    }
+    updateButton();
   }
   window.addEventListener('languagechange', () => { if (languagePreference === 'system') { updateButton(); if (refreshPanel) refreshPanel(); } });
+  window.addEventListener('pagehide', () => {
+    stopAmazon(false);
+    amazonReads.delete(document);
+    amazonPageRevision++;
+    refreshPanel = null;
+    document.getElementById(PANEL_ID)?.remove();
+  });
   addButton();
   new MutationObserver(addButton).observe(document.documentElement, { childList: true, subtree: true });
 })();

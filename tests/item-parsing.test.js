@@ -66,6 +66,13 @@ assert.equal(reconciled.amount, 6542, 'exclude the separate shipment, do not sum
 assert.deepEqual(Array.from(groupItems(reconciled.items), g => [g.name, g.quantity]),
   [['iPad Air M4', 3], ['MacBook Air 13', 3], ['iPad A16', 2]]);
 assert.equal(reconcileItems(pkg, products.map((p, i) => i === 1 ? { ...p, price: 700 } : p)).amount, null, 'conflicting unit prices');
+const differentPrices = products.filter(p => p.asin === pkg[0].asin)
+  .map((p, i) => ({ ...p, price: 700 + i }));
+const ambiguous = reconcileItems([pkg[0]], differentPrices);
+assert.equal(ambiguous.amount, null);
+assert.equal(ambiguous.items[0].price, null);
+assert.equal(ambiguous.items[0].name, names[0], 'unambiguous name survives an unresolved unit price');
+assert.equal(reconcileItems([pkg[0]], [...differentPrices, { ...differentPrices[0], name: 'Other' }]).items[0].name, '');
 assert.equal(reconcileItems([{ ...pkg[0], quantity: 4 }], products).amount, null, 'do not exceed purchased quantity');
 assert.equal(reconcileItems(pkg, products.filter(p => p.asin !== ids[2])).amount, null, 'missing purchase row');
 assert.equal(reconcileItems(pkg, products.map(p => ({ ...p, price: null }))).amount, null, 'missing prices');
@@ -137,17 +144,22 @@ test('extracts all loaded package links beyond 80, deduplicates and continues af
     parseFromString(html) { return doc(html); }
   };
   const requests = [];
+  let now = Date.parse('2026-01-01T00:00:00Z');
+  const times = [];
+  context.Date = class extends Date { static now() { return now; } };
+  context.setTimeout = (done, ms) => { now += ms; done(); };
   let active = 0, maxActive = 0;
   context.fetch = async url => {
     const { pathname } = new URL(url);
     const n = Number(pathname.split('/').at(-1));
     requests.push(n);
+    times.push(now);
     active += 1;
     maxActive = Math.max(maxActive, active);
     await Promise.resolve();
     active -= 1;
     return {
-      url, ok: n !== 82, status: n === 82 ? 503 : 200,
+      url, ok: n !== 82, status: n === 82 ? 404 : 200,
       text: async () => `<div class="pt-delivery-card-trackingId">${trackingNumber(n)}</div>`
     };
   };
@@ -155,12 +167,13 @@ test('extracts all loaded package links beyond 80, deduplicates and continues af
   assert.equal(requests.length, count, 'must attempt every unique loaded link, including the tail');
   assert.deepEqual(requests, Array.from({ length: count }, (_, i) => i + 1));
   assert.equal(maxActive, 1, 'keep requests sequential');
+  assert.ok(times.slice(1).every((t, i) => t - times[i] >= 1000), 'space every request, including the one after 404');
   const rows = [...context.document.querySelectorAll('tbody tr')];
   assert.equal(rows.length, count - 1);
   assert.match(rows[80].textContent, new RegExp(trackingNumber(81)));
   assert.match(rows.at(-1).textContent, new RegExp(trackingNumber(86)));
   const summary = context.document.getElementById('amazon-tracking-assistant-panel').textContent;
   assert.match(summary, /候选物流页 86 个，成功读取 85 个，识别 85 个单号；异常 1 个/);
-  assert.match(summary, /HTTP 503/);
+  assert.match(summary, /HTTP 404/);
   assert.equal(context.document.getElementById('amazon-tracking-assistant-button').disabled, false);
 });
