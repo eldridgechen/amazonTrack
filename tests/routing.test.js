@@ -153,3 +153,23 @@ test('同来源的分段旧号与标准号合并时保留复核，旧记录冲�
   assert.throws(() => ma.merge([old, clean], [clean]), /同号|重复/);
   assert.deepEqual(structuredClone(old), before);
 });
+
+test('专用字段排除粘连双号，常见复制分隔只归一化完整的已知单号', () => {
+  const mail = '9400000000000000000001', ups = '1Z0000000000000001';
+  for (const api of [aa, ma]) {
+    const field = value => api.trackingFromDeliveryCard(doc('<span class="pt-delivery-card-trackingId">Tracking ID: ' + value + '</span>'));
+    for (const [code, groups] of [[mail, mail.match(/.{1,4}/g)], [ups, ['1z', '000000', '00', '00000001']],
+      [row.tracking, ['TBA', '0000', '0000', '0001SEE']]]) {
+      for (const gap of ['--', ' - ', '  ', '–', '\u2009', '\u202f']) {
+        assert.equal(field(groups.join(gap)), code);
+        assert.equal(api.normalizeTracking(groups.join(gap)), code);
+      }
+      for (const extra of [row.tracking, mail, ups]) {
+        for (const sep of ['', '-']) assert.equal(field(code + sep + extra), '');
+      }
+    }
+    assert.equal(field('94000000000  00000000001'), '');
+    assert.equal(field('94000000000\n00000000001'), '');
+    assert.equal(field('LOCAL-123456'), 'LOCAL-123456');
+  }
+});

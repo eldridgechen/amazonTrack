@@ -619,6 +619,25 @@ for (const mod of [false, true]) {
     assert.doesNotMatch(page.result(), /请在 Amazon 完成人机验证/);
   });
 
+  test(prefix + ' 当前页有相同的分组旧标记时拦截，重新读取仍不触发外部请求', async () => {
+    const page = fixture(mod, shippedTracker(1), 'https://www.amazon.com/progress-tracker/package?orderId=' +
+      order(1) + '&shipmentId=SHIP001&packageIndex=1');
+    const entry = [...(mod ? page.shadow() : page.document).querySelectorAll('button')]
+      .find(b => b.textContent === '核对本页物流');
+    for (const separator of ['--', '–', '  ']) {
+      const formatted = postNumber.match(/.{1,4}/g).join(separator);
+      page.context.localStorage.getItem = key => key === stateKey ?
+        JSON.stringify({ [formatted]: { status: 'submitted' } }) : null;
+      await entry.onclick({ isTrusted: true });
+      const result = mod ? page.panel() : page.shadow().querySelector('[role=status]').textContent;
+      assert.match(result, /本地同号，已拦截/);
+      assert.match(result, /平台收货 · 待确认/);
+      assert.doesNotMatch(result, /平台已收货|已签收|待核对平台历史/);
+    }
+    assert.deepEqual(page.log, []);
+    assert.deepEqual(page.writes, []);
+  });
+
   test(prefix + ' 物流详情单页同号标记实时拦截，不显示错误地址或未经核实的关联', async () => {
     const page = fixture(mod, shippedTracker(1), 'https://www.amazon.com/progress-tracker/package?orderId=' +
       order(1) + '&shipmentId=SHIP001&packageIndex=1');
@@ -900,6 +919,45 @@ for (const mod of [false, true]) {
   });
 
   if (mod) {
+    test('MOD 旧收货记录可能在长号中间换行时只暂停相关号，不冒认同号或收货，导出列为待复核', async () => {
+      for (const sep of ['\n', '\r\n', ' ', '  ']) {
+        const page = checkSetup(latestCard(1, [[4]]));
+        page.response = () => ({ body: shippedTracker(1) });
+        const db = page.values['mod-offline-v1'];
+        const pack = { source: 'A', orders: [order(1)], amount: 10, review: false,
+          items: [{ asin: 'B000000001', name: 'Example tablet', price: 10, quantity: 1 }] };
+        db.packs = [{ ...pack, tracking: postNumber }, { ...pack, tracking: number(3) }];
+        const exportButton = [...page.shadow().querySelectorAll('button')].find(b => b.textContent === '导出此来源');
+        const split = postNumber.slice(0, 11) + sep + postNumber.slice(11);
+        db.lines = [{ raw: split, tracking: '', void: false }];
+        const before = structuredClone(db);
+        await page.check();
+        assert.match(page.result(), /本地单号疑似断行/);
+        assert.match(page.result(), /平台收货 · 待确认/);
+        assert.doesNotMatch(page.result(), /本地同号|待核对平台历史/);
+        await exportButton.onclick();
+        assert.deepEqual(page.downloads.at(-1).packs.map(row => row.review), [true, false]);
+        assert.deepEqual(db, before);
+        const current = fixture(true, shippedTracker(1), 'https://www.amazon.com/progress-tracker/package?orderId=' +
+          order(1) + '&shipmentId=SHIP001&packageIndex=1');
+        current.values['mod-offline-v1'] = db;
+        const button = [...current.shadow().querySelectorAll('button')].find(b => b.textContent === '核对本页物流');
+        await button.onclick({ isTrusted: true });
+        assert.match(current.panel(), /本地单号疑似断行/);
+        assert.doesNotMatch(current.panel(), /本地同号|待核对平台历史/);
+        assert.deepEqual(current.log, []);
+        assert.deepEqual(current.writes, []);
+        db.lines[0].void = true;
+        await page.check();
+        assert.match(page.result(), /待核对平台历史/);
+        db.lines = [{ raw: split, tracking: '', void: false }, { raw: postNumber, tracking: postNumber }];
+        await page.check();
+        assert.match(page.result(), /本地同号，已拦截/);
+        assert.equal(page.log.length, 1);
+        assert.deepEqual(page.writes, []);
+      }
+    });
+
     test('MOD 导入包裹的旧版已报状态同样拦截，保留本地记录和其他待报单号', async () => {
       const page = checkSetup(latestCard(1, [[1], [2], [3]]));
       page.response = (p, url) => ({ body: delivery(1 + Number(url.searchParams.get('pkg')), details(1)) });

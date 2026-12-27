@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Amazon 物流号与包裹商品金额助手
 // @namespace    https://github.com/eldridgechen/amazonTrack
-// @version      1.2.17
+// @version      1.2.18
 // @description  从 Amazon 物流详情页精确读取运单号，提供本地复核、导出及 Buying Group 地址分流。
 // @match        https://www.amazon.com/your-orders/*
 // @match        https://www.amazon.com/gp/css/order-history*
@@ -19,7 +19,7 @@
   const BUTTON_ID = 'amazon-tracking-assistant-button';
   const PANEL_ID = 'amazon-tracking-assistant-panel';
   const STORAGE_KEY = 'amazon-tracking-assistant-submissions-v1';
-  const SCRIPT_VERSION = '1.2.17';
+  const SCRIPT_VERSION = '1.2.18';
   const ORDER_RE = /\b\d{3}-\d{7}-\d{7}\b/g;
 
   const text = value => String(value || '').replace(/\s+/g, ' ').trim();
@@ -181,11 +181,12 @@
   // 仅从 TBA 数字单号末尾移除 Amazon 附加的 SEE。
   function normalizeTracking(value) {
     let id = String(value || '').trim().toUpperCase();
-    // Only group known carrier formats. Do not join columns, orders or arbitrary IDs.
-    if (id.length <= 50 && /^[A-Z0-9]+(?:[- \u00a0\u202f\u2010\u2011][A-Z0-9]+)+$/.test(id)) {
-      const compact = id.replace(/[- \u00a0\u202f\u2010\u2011]/g, '');
-      if (/^(?:1Z[A-Z0-9]{16}|TBA\d{12}(?:SEE)?|\d{22})$/.test(compact)) {
-        if (/^\d{8,}[ \u00a0\u202f]\d{8,}$/.test(id)) return '';
+    // Only normalize a complete known carrier number. Never fuse columns or two IDs.
+    if (id.length <= 54 && /^[A-Z0-9].*[A-Z0-9]$/.test(id)) {
+      const compact = id.replace(/[- \u00a0\u2009\u202f\u2010-\u2014]/g, '');
+      if (/^(?:1Z[A-Z0-9]{16}|TBA\d{12}(?:SEE)?|\d{22}){2}$/.test(compact)) return '';
+      if (id !== compact && /^(?:1Z[A-Z0-9]{16}|TBA\d{12}(?:SEE)?|\d{22})$/.test(compact)) {
+        if (/^\d{8,}[ \u00a0\u2009\u202f]+\d{8,}$/.test(id)) return '';
         id = compact;
       }
     }

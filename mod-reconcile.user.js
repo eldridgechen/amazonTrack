@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MOD 对账助手 · Amazon 多账号
 // @namespace    https://github.com/eldridgechen/amazonTrack/mod
-// @version      1.3.8
+// @version      1.3.9
 // @description  采集 Amazon 包裹，核对 MaxOutDeals 收货，支持本机按地址分流至 Buying Group
 // @match        https://www.amazon.com/your-orders/*
 // @match        https://www.amazon.com/gp/css/order-history*
@@ -32,11 +32,12 @@
 
   function normalizeTracking(value) {
     let id = String(value || '').trim().toUpperCase();
-    // Only group known carrier formats. Do not join columns, orders or arbitrary IDs.
-    if (id.length <= 50 && /^[A-Z0-9]+(?:[- \u00a0\u202f\u2010\u2011][A-Z0-9]+)+$/.test(id)) {
-      const compact = id.replace(/[- \u00a0\u202f\u2010\u2011]/g, '');
-      if (/^(?:1Z[A-Z0-9]{16}|TBA\d{12}(?:SEE)?|\d{22})$/.test(compact)) {
-        if (/^\d{8,}[ \u00a0\u202f]\d{8,}$/.test(id)) return '';
+    // Only normalize a complete known carrier number. Never fuse columns or two IDs.
+    if (id.length <= 54 && /^[A-Z0-9].*[A-Z0-9]$/.test(id)) {
+      const compact = id.replace(/[- \u00a0\u2009\u202f\u2010-\u2014]/g, '');
+      if (/^(?:1Z[A-Z0-9]{16}|TBA\d{12}(?:SEE)?|\d{22}){2}$/.test(compact)) return '';
+      if (id !== compact && /^(?:1Z[A-Z0-9]{16}|TBA\d{12}(?:SEE)?|\d{22})$/.test(compact)) {
+        if (/^\d{8,}[ \u00a0\u2009\u202f]+\d{8,}$/.test(id)) return '';
         id = compact;
       }
     }
@@ -811,6 +812,12 @@
     return tracking ? { tracking, detail } : { issue: 'missing', detail };
   }
 
+  function holdLabel(held, id, labels) {
+    if (!held) return labels.unknown;
+    if (held.exact.has(id)) return labels.held;
+    return held.wrapped.has(id) ? labels.wrapped : labels.pending;
+  }
+
   function currentTracking(labels, localHolds) {
     if (amazonRestricted(document)) return needsVerification(document) ? labels.verification : labels.stopped;
     const url = absoluteUrl(location.href);
@@ -826,7 +833,7 @@
     if (tracking) {
       const held = localHolds();
       lines.push(tracking + ' · ' + labels.check + ' · ' +
-        (!held ? labels.unknown : held.has(tracking) ? labels.held : labels.pending));
+        holdLabel(held, tracking, labels));
     }
     return lines.join('\n');
   }
@@ -962,7 +969,7 @@
       numbers.get(tracking).push({ job: jobs[i], detail });
     });
     const packages = [...numbers].map(([number, groups]) => {
-      const state = !held ? labels.unknown : held.has(number) ? labels.held : labels.pending;
+      const state = holdLabel(held, number, labels);
       // One parcel can be linked from multiple orders. Do not report conflicting snapshots as facts.
       const stages = unique(groups.map(({ job, detail }) => detail?.stage || job.progress.move));
       const carriers = unique(groups.map(({ detail }) => detail?.carrier));
@@ -2042,7 +2049,7 @@
   }
 
   // Browser UI and userscript storage
-  const VERSION = '1.3.8';
+  const VERSION = '1.3.9';
   const legacyId = 'mod-local-reconciliation';
   if (document.querySelector('[data-mod-reconcile-version="' + VERSION + '"]')) return;
   const amazon = location.hostname === 'www.amazon.com';
@@ -2277,14 +2284,36 @@
       if (!marks) return null;
       // Compare only tracking numbers already in this script's snapshot.
       // A match blocks a candidate without exporting any MOD receipt fields.
-      const held = marks.submitted;
-      for (const pack of db.packs || []) {
-        if (submissionHold(pack)) held.add(normalizeTracking(pack.tracking));
+      const held = marks.submitted, wrapped = new Set();
+      // MOD table text may flatten a hard wrap into a space. Two short values
+      // are not evidence of a single receipt. Flag only the matching candidate.
+      function suspectWrap(raw) {
+        if (!/\s/.test(raw)) return;
+        let previous = '';
+        for (const part of String(raw || '').trim().split(/\s+/)) {
+          const id = normalizeTracking(part);
+          if (previous && validTrack(id) && /^(?:1Z[A-Z0-9]{16}|TBA\d{12}(?:SEE)?|\d{22})$/.test(previous + id))
+            wrapped.add(normalizeTracking(previous + id));
+          previous = validTrack(id) ? id : '';
+        }
       }
-      for (const order of db.orders || []) held.add(normalizeTracking(order.tracking));
+      for (const pack of db.packs || []) {
+        if (submissionHold(pack)) {
+          held.add(normalizeTracking(pack.tracking));
+          suspectWrap(pack.tracking);
+        }
+      }
+      for (const order of db.orders || []) {
+        held.add(normalizeTracking(order.tracking));
+        suspectWrap(order.tracking);
+      }
       for (const line of db.lines || []) {
         if (line.void === true) continue;
-        if (line.tracking) held.add(normalizeTracking(line.tracking));
+        if (line.tracking) {
+          held.add(normalizeTracking(line.tracking));
+          suspectWrap(line.tracking);
+        }
+        for (const raw of String(line.raw || '').split(/[,;]+/)) suspectWrap(raw);
         for (const group of String(line.raw || '').split(/[,;\r\n]+/)) {
           // Also check a formatted single number before testing individual tokens.
           for (const part of [group, ...group.split(/\s+/)]) {
@@ -2293,16 +2322,18 @@
           }
         }
       }
-      return held;
+      return { exact: held, wrapped };
     }
     action('导出此来源', () => {
       const source = alias.value.trim(), db = load();
       const held = heldTracking(db);
       if (!held) fail('无法核实本地报单记录，请先检查浏览器存储。');
-      let blocked = 0;
+      let blocked = 0, wrapped = 0;
       const packs = db.packs.filter(p => p.source === source).map(p => {
-        if (!held.has(normalizeTracking(p.tracking))) return p;
-        blocked++;
+        const id = normalizeTracking(p.tracking);
+        if (held.exact.has(id)) blocked++;
+        else if (held.wrapped.has(id)) wrapped++;
+        else return p;
         return { ...p, review: true };
       });
       const pending = (db.pending || []).filter((r) => r.source === source);
@@ -2313,6 +2344,7 @@
       say('已生成 ' + packs.length + ' 个包裹，无物流原始记录 ' + pendingCount(pending) +
         '。其中 ' + addressed + ' 个有收货地址。' +
         (blocked ? blocked + ' 个与本地报单标记或 MOD 记录同号，已列为待复核。' : '') +
+        (wrapped ? wrapped + ' 个本地单号疑似断行，已列为待复核。' : '') +
         '请在本机工作台打开「按地址分流」核对。');
     });
     const inHistory = /\/(?:order-history|your-orders)(?:\/?$|\/orders(?:\/|$))/i.test(location.pathname);
@@ -2323,7 +2355,7 @@
         verification: '已停止。请在 Amazon 完成人机验证，再核对本页物流。未自动重试。',
         stopped: '已停止。请检查登录、人机验证、访问限制或订单页面变化。未自动重试。',
         multiple: '多条物流字段，待复核', missing: '未显示物流号', invalid: '物流号格式待复核', mismatch: '关联待复核',
-        held: '本地同号，已拦截', unknown: '本地记录不可用，暂停报单', pending: '待核对平台历史', merged: '同号合并',
+        wrapped: '本地单号疑似断行，暂停报单，请复核', held: '本地同号，已拦截', unknown: '本地记录不可用，暂停报单', pending: '待核对平台历史', merged: '同号合并',
         order: '订单', logistics: '物流', unconfirmed: '进度待核', placed: '已下单', preparing: '准备发货', unshipped: '待发货', shipped: '已发货',
         eta: '预计送达', unscheduled: '日期待定', late: '延误', transit: '运输中', out: '派送中', delivered: 'Amazon 显示送达',
         group: ' 组', units: ' 件', unknownUnits: '件数待核', waiting: '待核单号',
