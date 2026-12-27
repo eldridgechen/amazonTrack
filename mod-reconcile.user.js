@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MOD 对账助手 · Amazon 多账号
 // @namespace    https://github.com/eldridgechen/amazonTrack/mod
-// @version      1.3.2
+// @version      1.3.3
 // @description  采集 Amazon 包裹，核对 MaxOutDeals 收货，支持本机按地址分流至 Buying Group
 // @match        https://www.amazon.com/your-orders/*
 // @match        https://www.amazon.com/gp/css/order-history*
@@ -516,6 +516,8 @@
       .replace(/\s+(?:UNITED STATES(?: OF AMERICA)?|USA|US)$/, '')
       .replace(/(\d{5})-\d{4}$/, '$1')
       .replace(/\bDELAWARE (?=\d{5}$)/, 'DE ')
+      .replace(/\bOREGON (?=\d{5}$)/, 'OR ')
+      .replace(/\bNEW HAMPSHIRE (?=\d{5}$)/, 'NH ')
       .replace(/\bROAD\b/g, 'RD')
       .replace(/\bCIRCLE\b/g, 'CIR')
       .replace(/\bSTREET\b/g, 'ST')
@@ -550,6 +552,10 @@
       (b) => !blocks.some((other) => other !== b && other.contains(b)),
     )) {
       const lists = [...block.querySelectorAll('.displayAddressUL')];
+      // Order history renders a recipient button even when the address
+      // hasn't been opened. A name alone is not a conflicting destination.
+      if (!lists.length && block.matches('.order-header .yohtmlc-recipient') &&
+          block.querySelector('.a-popover-trigger') && !/\b\d{5}\b/.test(block.innerText || '')) continue;
       for (const row of lists.length ? lists : [block]) {
         const fields = [
           ...row.querySelectorAll(
@@ -572,10 +578,107 @@
     if (!addresses.length) return '';
     return unique(addresses).length === 1 ? addresses[0] : invalid;
   }
+  // Address-only preview. The order list cannot prove shipment or a carrier ID.
+  // Both userscripts deliberately share this code without a runtime dependency.
+  const previewCache = new WeakMap();
+  function recentOrders() {
+    const orders = new Map();
+    let latest = 0;
+    for (const card of document.querySelectorAll('.order-card')) {
+      const header = card.querySelector('.order-header');
+      if (!header) continue;
+      const title = text(header.innerText);
+      const date = title.match(/\bOrder placed\s+([A-Za-z]{3,9} \d{1,2}, \d{4})\b/i)?.[1];
+      const day = date && Date.parse(date + ' UTC');
+      if (!day || day < latest) continue;
+      if (day > latest) { orders.clear(); latest = day; }
+      const ids = orderIds(title);
+      if (ids.length !== 1) return null;
+      const order = ids[0];
+      const links = [...header.querySelectorAll('a[href*="order-details"]')];
+      const url = links.length === 1 && absoluteUrl(links[0].href);
+      if (!url || !sameOrigin(url.href) || url.username || url.password ||
+          !/^\/(?:your-orders|gp\/your-account|gp\/css)\/order-details\/?$/.test(url.pathname) ||
+          (url.searchParams.get('orderID') || url.searchParams.get('orderId')) !== order ||
+          orderIds(url.href).some(id => id !== order) || orders.has(order)) return null;
+      const groups = [], seen = new Set();
+      for (const box of card.querySelectorAll('.delivery-box')) {
+        const status = text(box.querySelector('.yohtmlc-shipment-status-primaryText')?.innerText);
+        if (!/^(?:Arriving|Arrives|Ordered|Not yet shipped|Preparing for shipment|Delivery date pending)\b/i.test(status)) continue;
+        const tracks = [...box.querySelectorAll('a[href]')].filter(isTrackingLink);
+        if (tracks.length) {
+          const link = tracks.length === 1 && sameOrigin(tracks[0].href);
+          if (!link || seen.has(link) || orderIds(link).some(id => id !== order)) return null;
+          seen.add(link);
+        }
+        const fields = '.item-box, .yo-enhanced-item-carousel__card';
+        const rows = [...box.querySelectorAll(fields)].filter(row => !row.querySelector(fields));
+        const items = rows.map(row => {
+          const titles = row.querySelectorAll('.yohtmlc-product-title a, .yo-enhanced-title a');
+          const a = titles.length === 1 ? titles[0] : null;
+          const badges = row.querySelectorAll('.product-image__qty');
+          const raw = badges.length === 1 ? text(badges[0].innerText) : badges.length ? '' : '1';
+          const n = /^\d+$/.test(raw) ? Number(raw) : 0;
+          const name = validItemName(a?.innerText);
+          return { name: name.length <= 1024 ? name : '', asin: asinFromElement(a),
+            quantity: Number.isSafeInteger(n) && n > 0 ? n : null, price: null };
+        });
+        if (!items.length || items.some(i => !i.asin || !i.name)) return null;
+        groups.push({ items, destination: shippingAddress(box, null) });
+      }
+      if (groups.length) orders.set(order, { order, date, url: url.href, groups, destination: shippingAddress(card, null) });
+    }
+    return orders.size && orders.size <= 20 ? [...orders.values()] : null;
+  }
+
+  async function previewOrders(rows, source) {
+    const guard = amazonGuard();
+    guard();
+    if (!/^[\p{L}\p{N}_.-]{1,32}$/u.test(source)) throw new AmazonPageError();
+    const scope = await amazonScope([], source, rows);
+    const cached = previewCache.get(document);
+    const age = cached && Date.now() - cached.at;
+    guard();
+    if (JSON.stringify(recentOrders()) !== JSON.stringify(rows)) throw new AmazonReadStop();
+    if (scope && cached?.scope === scope && age >= 0 && age < amazonReuseMs) return cached.payload;
+    previewCache.delete(document);
+    const pending = [];
+    for (const row of rows) {
+      let destination = row.destination;
+      if (destination === '' && !row.groups.some(group => group.destination !== '')) {
+        const detail = await fetchDocument(row.url, guard, undefined, row.order);
+        destination = shippingAddress(detail);
+      }
+      guard();
+      row.groups.forEach((group, i) => {
+        const address = group.destination === '' ? destination : group.destination;
+        pending.push({ source, order: row.order, copy: i + 1, status: '待核物流', items: group.items,
+          destination: (destination === null || (destination && address !== destination)) ? '' : address || '' });
+      });
+    }
+    guard();
+    if (JSON.stringify(recentOrders()) !== JSON.stringify(rows)) throw new AmazonReadStop();
+    const payload = { format: 'mod-amazon-2', source, packs: [], pending };
+    if (scope && pending.every(r => r.destination)) previewCache.set(document, { scope, at: Date.now(), payload });
+    return payload;
+  }
+
+  // Keep a representative reference for Desktop's warehouse check. A real
+  // suite, ZIP or locality cannot be replaced by an account suffix.
+  function compatibleDestination(values) {
+    if (!values.length || !values.every(Boolean)) return '';
+    if (unique(values).length === 1) return values[0];
+    const bases = values.map(value => value.replace(
+      /( (?:RD|CIR|ST|AVE|WAY|BLVD|DR|LN|PL|PKWY|CT|HWY|TER|PLZ|TRL|TPKE|LOOP|PIKE)(?: (?:N|NE|E|SE|S|SW|W|NW))?(?: UNIT [A-Z0-9-]+)?) [A-Z]{1,3}-?\d{3,8}(?= [A-Z][A-Z '-]* [A-Z]{2} \d{5}$)/,
+      '$1',
+    ));
+    return unique(bases).length === 1 ? values.find((value, i) => value !== bases[i]) || values[0] : '';
+  }
   function packageAddress(doc, ids, cache) {
     // A tracking-page address is a cross-check, never a substitute for missing order evidence.
     const orders = ids.map((id) => cache.get(id)?.destination);
-    if (!orders.every(Boolean) || unique(orders).length !== 1) return '';
+    const destination = compatibleDestination(orders);
+    if (!destination) return '';
     // A partially loaded package list must not make one known order appear complete.
     const counts = [...doc.querySelectorAll('h1,h2,h3,h4,h5,.a-text-bold')].map(el =>
       text(el.textContent).match(/^(\d+)\s+orders?\s+in\s+this\s+package\b/i)?.[1]).filter(Boolean);
@@ -585,11 +688,15 @@
       if (linked.length !== 1 || !ids.includes(linked[0])) return '';
     }
     const direct = shippingAddress(doc, null);
-    if (direct === null || (direct && direct !== orders[0])) return '';
-    return orders[0];
+    if (direct === null || (direct && !compatibleDestination([destination, direct]))) return '';
+    return destination;
   }
   function mergeAddress(a, b) {
-    if (a && b && a !== b) fail('同一记录收货地址冲突，原数据保留，请核实地址');
+    if (a && b && a !== b) {
+      const destination = compatibleDestination([a, b]);
+      if (!destination) fail('同一记录收货地址冲突，原数据保留，请核实地址');
+      return destination;
+    }
     return a || b || '';
   }
   function route(row, locations = []) {
@@ -1603,7 +1710,7 @@
   panel.hidden = true;
   const header = el(panel, 'header');
   el(header, 'strong', amazon ? 'Amazon · 包裹采集' : 'MaxOutDeals · 收货对账');
-  el(header, 'small', '本地数据 · v1.3.2');
+  el(header, 'small', '本地数据 · v1.3.3');
   el(header, 'button', '关闭').onclick = () => {
     if (modRead) stopModRead('已关闭面板，中止读取');
     if (amazon && busy) stopAmazon();
@@ -1673,6 +1780,7 @@
     globalThis.window?.addEventListener('pagehide', () => {
       stopAmazon(false);
       amazonReads.delete(document);
+      previewCache.delete(document);
       amazonPageRevision++;
     });
     hint.textContent =
@@ -1741,6 +1849,28 @@
       say('已生成 ' + packs.length + ' 个包裹，无物流原始记录 ' + pendingCount(pending) +
         '。其中 ' + addressed + ' 个有收货地址。请在本机工作台打开「按地址分流」核对。');
     });
+    if (/\/(?:order-history|your-orders)(?:\/?$|\/orders(?:\/|$))/i.test(location.pathname)) action('预核最新订单', async () => {
+      const source = alias.value.trim();
+      if (!validAlias(source)) fail('请先填写此浏览器的来源别名');
+      const rows = recentOrders();
+      if (!rows || amazonRestricted(document)) fail('未找到可核对的订单，请检查下单日与登录状态。');
+      if (!window.confirm('预核本页 ' + rows[0].date + ' 的 ' + rows.length +
+        ' 笔订单。缺地址时每单最多读取一次详情。文件含收货地址，仅用于本机分流，请私下保管。')) return;
+      alias.disabled = true;
+      amazonStopped = false;
+      stop.hidden = false;
+      stop.disabled = false;
+      try {
+        const payload = await previewOrders(rows, source);
+        download('Amazon-Precheck-' + Date.now(), payload);
+        say('预核 ' + rows.length + ' 单，' + payload.pending.length + ' 个配送组。请在工作台按地址分流，发货后再采集物流号。');
+      } catch {
+        say('预核已停止，请检查订单详情、登录状态或页面是否变化。');
+      } finally {
+        alias.disabled = false;
+        stop.hidden = true;
+      }
+    });
   } else {
     hint.textContent =
       '清除筛选后，在 Locations 同步仓库，在 Received Items 同步收货，在 Tracking 同步报单。Commit 核价按月读取 View 历史。当前页面 2 分钟内可复用本机结果，正式报单前请到原站复核。';
@@ -1803,6 +1933,8 @@
             ![...x.packs, ...(x.pending ?? [])].every((p) => p.source === x.source)
           )
             fail('非本助手的 Amazon 文件');
+          if (x.pending?.some(r => r.status === '待核物流'))
+            fail('预核文件仅用于本机工作台按地址分流。发货后请导出正式来源。');
           incoming.push(...x.packs);
           history.push(...(x.pending ?? []));
         }

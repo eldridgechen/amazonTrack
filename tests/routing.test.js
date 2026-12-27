@@ -71,3 +71,23 @@ test('同号增补了另一张订单时不能用第一张订单的地址补齐',
   assert.equal(ma.merge([two], [one])[0].destination, '');
   assert.equal(ma.merge([one], [{ ...two, destination }])[0].destination, destination);
 });
+
+test('合包允许街道末尾会员标识不同，仍保留真实单元和原始标记', () => {
+  for (const api of [aa, ma]) {
+    const apply = (a, b, detail = '') => api.packageAddress(doc(detail), ['a', 'b'],
+      new Map([['a', { destination: a }], ['b', { destination: b }]]));
+    const ref = destination.replace(' SAMPLE', ' M0099 SAMPLE');
+    const other = ref.replace('M0099', 'M-1099');
+    assert.equal(apply(ref, other), ref);
+    assert.equal(apply(destination, ref), ref);
+    assert.equal(apply(ref, other, block('C5')), ref);
+    assert.equal(apply(ref, other, block('C50')), '');
+    assert.equal(apply(ref, other.replace('C5', 'C50')), '');
+    assert.equal(apply(ref, other.replace('19701', '19702')), '');
+    assert.equal(apply(destination.replace('C5', 'M0099'), destination.replace('C5', 'M1099')), '');
+    assert.equal(apply(destination.replace(' UNIT C5', ' A001 B002'), destination.replace(' UNIT C5', ' A001 C003')), '');
+    const street = destination.replace(' UNIT C5', ' M1234');
+    assert.equal(apply(street, street.replace('M1234', 'M7890')), street);
+    assert.equal(apply(street, street.replace('M1234', 'UNIT M1234')), '');
+  }
+});

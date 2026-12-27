@@ -56,6 +56,7 @@ function fixture(mod, body, url = history, language = 'zh-CN') {
     panel: () => mod ? root.querySelector('section > p').textContent :
       root.querySelector('#amazon-tracking-assistant-panel').textContent,
     alias: () => root.querySelector('nav input'),
+    preview: () => [...root.querySelectorAll('button')].find(b => b.textContent === '预核最新订单').onclick(),
     stopButton: () => [...root.querySelectorAll('button')].find(b => b.textContent === '中止读取'),
     stop: () => browser.stopButton().onclick(),
     rows: () => mod ? values['mod-offline-v1'].packs.map(p => p.tracking) :
@@ -82,6 +83,83 @@ function fixture(mod, body, url = history, language = 'zh-CN') {
 
 for (const mod of [false, true]) {
   const prefix = mod ? 'MOD' : 'Amazon';
+
+  function latestCard(n, groups, date = 'December 26, 2026', extra = '') {
+    const item = (q, carousel) => '<div class="' + (carousel ? 'yo-enhanced-item-carousel__card' : 'item-box') +
+      '"><div class="product-image"><span class="product-image__qty">' + q + '</span></div><div class="' +
+      (carousel ? 'yo-enhanced-title' : 'yohtmlc-product-title') + '"><a href="/dp/B000000001">Test speaker</a></div></div>';
+    return '<article class="order-card"><div class="order-header"><div>ORDER PLACED</div><div>' + date +
+      '</div><div class="yohtmlc-recipient">Ship to <a class="a-popover-trigger">Private recipient</a></div>' +
+      '<div>' + details(n) + '</div> Order # ' + order(n) + '</div>' + groups.map((amounts, j) =>
+      '<section class="delivery-box"><div class="yohtmlc-shipment-status-primaryText">Arriving Wednesday</div>' +
+      '<a href="/progress-tracker/package?orderId=' + order(n) + '&amp;pkg=' + j + '">Track package</a>' +
+      amounts.map(q => item(q, amounts.length === 3)).join('') + '</section>').join('') + extra + '</article>';
+  }
+  function setupPrecheck(body) {
+    const page = fixture(mod, body);
+    const notes = [], downloads = [];
+    page.notes = notes;
+    page.downloads = downloads;
+    page.context.window.prompt = () => 'A';
+    page.context.window.confirm = () => true;
+    page.context.window.alert = s => notes.push(s);
+    page.context.Blob = class { constructor(parts) { downloads.push(JSON.parse(parts[0])); } };
+    page.context.URL = class extends URL { static createObjectURL() { return 'blob:sample'; } static revokeObjectURL() {} };
+    page.response = (path, url) => ({
+      body: '<div id="orderId">' + url.searchParams.get('orderID') + '</div><div id="shippingAddress">' +
+        '<ul class="displayAddressUL"><li class="displayAddressFullName">Private person</li>' +
+        '<li class="displayAddressAddressLine1">777 NE Example Way</li><li class="displayAddressAddressLine2">M0099</li>' +
+        '<li class="displayAddressCityStateOrRegionPostalCode">Sample, Oregon 97002-0001</li></ul></div>',
+    });
+    return page;
+  }
+
+  test(prefix + ' 最新下单日按订单预核四单七组，覆盖轮播、缓存、隐私与不写账本', async () => {
+    const page = setupPrecheck(latestCard(1, [[4, 3]]) + latestCard(2, [[4], [4], [4]]) +
+      latestCard(3, [[2], [4, 4, 4]]) + latestCard(4, [[4]]) + latestCard(5, [[8]], 'December 25, 2026'));
+    assert.equal(page.log.length, 0);
+    await page.preview();
+    assert.deepEqual(page.log, Array(4).fill('/gp/your-account/order-details'));
+    assert.equal(page.downloads.length, 1);
+    const data = page.downloads[0];
+    assert.deepEqual(data.packs, []);
+    assert.equal(data.format, 'mod-amazon-2');
+    assert.deepEqual(data.pending.map(p => p.items.reduce((n, v) => n + v.quantity, 0)), [7, 4, 4, 4, 2, 12, 4]);
+    assert.ok(data.pending.every(r => r.destination === '777 NE EXAMPLE WAY M0099 SAMPLE OR 97002' && r.status === '待核物流'));
+    assert.deepEqual(data.pending.map(r => r.copy), [1, 1, 2, 3, 1, 2, 1]);
+    assert.doesNotMatch(JSON.stringify(data), /Private|tracking|https|ref_=|97002-0001/);
+    await page.preview();
+    assert.equal(page.log.length, 4);
+    assert.equal(page.downloads.length, 2);
+    assert.deepEqual(page.writes, []);
+    page.advance(121000);
+    await page.preview();
+    assert.equal(page.log.length, 8);
+  });
+
+  test(prefix + ' 预核拒绝错号与非详情链接，取消、验证或切换账户后不得导出', async () => {
+    const card = latestCard(1, [[3]]);
+    for (const bad of [card.replace('orderId=' + order(1), 'orderId=' + order(2)),
+      card.replace('/gp/your-account/', 'https://invalid.example/'), card.replace('Arriving Wednesday', 'Cancelled'),
+      card.replace('December 26, 2026', 'invalid'), card.replace('order-details?', 'order-details/buy?')]) {
+      const page = setupPrecheck(bad);
+      await page.preview();
+      assert.deepEqual(page.log, []);
+      assert.deepEqual(page.downloads, []);
+    }
+    for (const stop of ['cancel', 'challenge', 'account']) {
+      const page = setupPrecheck(card + latestCard(2, [[4]]));
+      if (stop === 'cancel') page.context.window.prompt = page.context.window.confirm = () => null;
+      page.response = () => {
+        if (stop === 'account') page.document.querySelector('#nav-link-accountList-nav-line-1').textContent = 'Other';
+        return { status: stop === 'challenge' ? 429 : 200 };
+      };
+      await page.preview();
+      assert.equal(page.log.length, stop === 'cancel' ? 0 : 1);
+      assert.equal(page.downloads.length, 0);
+      assert.deepEqual(page.writes, []);
+    }
+  });
 
   test(prefix + ' 分流禁止使用跳转到其他订单的商品与地址', async () => {
     for (const reply of [
