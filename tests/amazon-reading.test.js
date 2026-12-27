@@ -400,6 +400,105 @@ for (const mod of [false, true]) {
       '<div class="pt-delivery-card-trackingId">Tracking ID: ' + id + '</div></div></div>' : '') + details(n);
   const shippedTracker = n => tracker(n, 'Shipped', 2, postNumber, 'Package left the shipper facility');
 
+  test(prefix + ' 普通订单卡与预核识别相同配送链接，非配送区和错单不发请求', async () => {
+    const valid = latestCard(1, [[4], [4]], 'December 26, 2026', link(9));
+    const wrong = latestCard(2, [[4]]).replace('orderId=' + order(2), 'orderId=' + order(3));
+    const wrongHeader = latestCard(3, [[4]]).replace(details(3), details(2));
+    const page = setupPrecheck(valid + wrong + wrongHeader);
+    const address = page.response;
+    page.response = (path, url) => {
+      if (path.includes('order-details')) {
+        assert.equal(url.searchParams.get('orderID'), order(1));
+        return { body: price.replace('<div>', '<div><span class="od-item-view-qty">8</span>') + address(path, url).body };
+      }
+      assert.equal(url.searchParams.get('orderId'), order(1));
+      const item = '<ol><li>' + product + '<span>4</span></li></ol>';
+      return { body: url.searchParams.get('pkg') === '0' ? '<section>' + shippedTracker(1) + item + '</section>' :
+        tracker(1, 'Ordered', 1) };
+    };
+    await page.read();
+    assert.deepEqual(page.log, ['/progress-tracker/package', '/gp/your-account/order-details', '/progress-tracker/package']);
+    assert.deepEqual([...page.rows()], [postNumber]);
+    const exportButton = [...page.shadow().querySelectorAll('button')].find(b =>
+      b.textContent === (mod ? '导出此来源' : '按地址分流 · JSON'));
+    await exportButton.onclick({ isTrusted: true });
+    const file = page.downloads.at(-1);
+    assert.equal(file.packs.length, 1);
+    assert.deepEqual(file.packs[0].orders, [order(1)]);
+    assert.equal(file.packs[0].items[0].quantity, 4);
+    assert.equal(file.packs[0].review, false);
+    assert.equal(page.log.length, 3);
+  });
+
+  test(prefix + ' 专用物流页缺少详情链接时保留唯一订单卡线索，保持待复核且不额外请求', async () => {
+    const page = setupPrecheck(latestCard(1, [[4]]));
+    page.response = () => ({ body: delivery(1) });
+    await page.read();
+    assert.deepEqual(page.log, ['/progress-tracker/package']);
+    assert.deepEqual([...page.rows()], [number(1)]);
+    const exportButton = [...page.shadow().querySelectorAll('button')].find(b =>
+      b.textContent === (mod ? '导出此来源' : '按地址分流 · JSON'));
+    await exportButton.onclick({ isTrusted: true });
+    const [pack] = page.downloads.at(-1).packs;
+    assert.deepEqual(pack.orders, [order(1)]);
+    assert.equal(pack.review, true);
+    assert.equal(pack.amount, null);
+    assert.equal(pack.destination, '');
+    if (!mod) {
+      const copies = [];
+      page.context.navigator.clipboard = { writeText: value => copies.push(value) };
+      await [...page.shadow().querySelectorAll('button')].find(b => b.textContent === '复制单号').onclick();
+      assert.deepEqual(copies, []);
+    }
+    assert.deepEqual(page.log, ['/progress-tracker/package']);
+  });
+
+  test(prefix + ' 常规采集跳过订单参数冲突的旧卡，直开异常链接也不读订单详情', async () => {
+    const card = latestCard(1, [[4]]).replace('class="order-card"', 'class="order-card" data-order-id="' + order(1) + '"');
+    for (const href of ['orderId=' + order(2), 'orderId=' + order(1) + '&amp;orderID=' + order(2),
+      'orderId=invalid', 'orderId=' + order(1) + '&amp;pkg=9']) {
+      const page = setupPrecheck(card.replace('orderId=' + order(1), href));
+      page.response = () => ({ body: delivery(1, details(2)) });
+      await page.read();
+      assert.deepEqual(page.log, []);
+      assert.deepEqual([...page.rows()], []);
+    }
+    const current = fixture(mod, delivery(1, details(2)),
+      'https://www.amazon.com/progress-tracker/package?orderId=' + order(1) + '&orderID=' + order(2));
+    await current.read();
+    assert.deepEqual(current.log, []);
+    if (mod) assert.deepEqual([...current.rows()], []);
+    else {
+      assert.match(current.panel(), /待复核/);
+      assert.doesNotMatch(current.panel(), new RegExp(order(2)));
+    }
+  });
+
+  test(prefix + ' 常规采集不能将错订单的物流页当作已确认候选，不能额外拉取错单详情', async () => {
+    const body = latestCard(1, [[4]]).replace('class="order-card"', 'class="order-card" data-order-id="' + order(1) + '"');
+    const page = setupPrecheck(body);
+    const address = page.response;
+    page.response = (path, url) => ({ body: path.includes('order-details') ?
+      price + address(path, url).body : delivery(1, details(2)) });
+    await page.read();
+    assert.deepEqual(page.log, ['/progress-tracker/package']);
+    if (mod) assert.deepEqual([...page.rows()], []);
+    else {
+      const row = page.document.querySelector('tbody tr');
+      assert.ok(row);
+      assert.doesNotMatch(row.textContent, new RegExp(order(2)));
+      assert.match(row.textContent, /待复核/);
+      const copies = [];
+      page.context.navigator.clipboard = { writeText: value => copies.push(value) };
+      await [...page.shadow().querySelectorAll('button')].find(b => b.textContent === '复制单号').onclick();
+      assert.deepEqual(copies, []);
+      const download = [...page.shadow().querySelectorAll('button')].find(b => b.textContent === '按地址分流 · JSON');
+      await download.onclick({ isTrusted: true });
+      assert.equal(page.downloads.at(-1).packs[0].review, true);
+      assert.equal(page.downloads.at(-1).packs[0].destination, '');
+    }
+  });
+
   test(prefix + ' 物流详情的已发货、离开发货方和当前步骤应覆盖仅有预计日期的卡片', async () => {
     const page = checkSetup(latestCard(1, [[4]]));
     page.response = () => ({ body: shippedTracker(1) });
@@ -919,6 +1018,38 @@ for (const mod of [false, true]) {
   });
 
   if (mod) {
+    test('MOD 不等长、多段和带连字符的旧断行只暂停对应候选，原文与无关包裹不变', async () => {
+      const page = checkSetup(latestCard(1, [[4]]));
+      page.response = () => ({ body: shippedTracker(1) });
+      const db = page.values['mod-offline-v1'];
+      const pack = { source: 'A', orders: [order(1)], amount: 10, review: false,
+        items: [{ asin: 'B000000001', name: 'Example tablet', price: 10, quantity: 1 }] };
+      db.packs = [postNumber, number(2), '1Z0000000000000012', number(3)].map(tracking => ({ ...pack, tracking }));
+      const download = [...page.shadow().querySelectorAll('button')].find(b => b.textContent === '导出此来源');
+      const splits = Array.from({ length: postNumber.length - 1 }, (_, i) =>
+        postNumber.slice(0, i + 1) + '\n' + postNumber.slice(i + 1));
+      splits.push(postNumber.match(/.{1,4}/g).join('\r\n'), '9400-0000-000\n0000-0000-001',
+        '9400 0000\n00000000\n000001', '9400\n0000 0000 0000 0000 01',
+        '9400 - 0000 - 000\n0000 - 0000 - 001', '9400 – 0000\n0000 – 0000 – 0000 – 01',
+        '9400\n0000 -- 0000 -- 0000 -- 0000 -- 01');
+      for (const raw of splits) {
+        db.lines = [{ raw: raw + ',TBA\n0000-0000-0002SEE', tracking: '' },
+          { raw: '1z-000000\n00-00000012', tracking: '' }];
+        const before = structuredClone(db);
+        await page.check();
+        assert.match(page.result(), /本地单号疑似断行/);
+        assert.doesNotMatch(page.result(), /本地同号|待核对平台历史/);
+        await download.onclick();
+        assert.deepEqual(page.downloads.at(-1).packs.map(row => row.review), [true, true, true, false]);
+        assert.deepEqual(db, before);
+      }
+      db.lines = [{ raw: '9400,000000000000000001;TBA,000000000002' },
+        { raw: '9400 --- 000000000000000001' }, { raw: '1Z000000\n0000000012', void: true }];
+      await download.onclick();
+      assert.deepEqual(page.downloads.at(-1).packs.map(row => row.review), [false, false, false, false]);
+      assert.deepEqual(page.writes, []);
+    });
+
     test('MOD 旧收货记录可能在长号中间换行时只暂停相关号，不冒认同号或收货，导出列为待复核', async () => {
       for (const sep of ['\n', '\r\n', ' ', '  ']) {
         const page = checkSetup(latestCard(1, [[4]]));

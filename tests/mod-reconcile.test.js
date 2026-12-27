@@ -556,6 +556,8 @@ test('MOD 已有分段收货号与来源包裹按同号核对，多号仍需拆�
   assert.equal(receipt(formatted).tracking, tracking);
   assert.equal(receipt(formatted + ' ' + p.tracking).tracking, '');
   assert.equal(receipt('94000000000 00000000001').tracking, '');
+  assert.equal(receipt('9400 --- 000000000000000001').tracking, '');
+  assert.equal(receipt('9400 - 0000 - 0000 - 0000 - 0000 - 01').tracking, '9400000000000000000001');
   const result = reconcile({ ...db, packs: [{ ...p, tracking }], lines: [{ ...line, tracking: formatted }],
     orders: [{ tracking: formatted.replaceAll(' ', '-'), status: 'RECEIVED' }] });
   assert.equal(result.length, 1);

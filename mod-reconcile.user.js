@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MOD 对账助手 · Amazon 多账号
 // @namespace    https://github.com/eldridgechen/amazonTrack/mod
-// @version      1.3.9
+// @version      1.3.11
 // @description  采集 Amazon 包裹，核对 MaxOutDeals 收货，支持本机按地址分流至 Buying Group
 // @match        https://www.amazon.com/your-orders/*
 // @match        https://www.amazon.com/gp/css/order-history*
@@ -32,6 +32,8 @@
 
   function normalizeTracking(value) {
     let id = String(value || '').trim().toUpperCase();
+    // The MOD table uses a standalone placeholder between independent values.
+    if (/\s---\s/.test(id)) return '';
     // Only normalize a complete known carrier number. Never fuse columns or two IDs.
     if (id.length <= 54 && /^[A-Z0-9].*[A-Z0-9]$/.test(id)) {
       const compact = id.replace(/[- \u00a0\u2009\u202f\u2010-\u2014]/g, '');
@@ -83,21 +85,36 @@
     );
   }
 
+  const legacyCard = '[data-order-id], .yohtmlc-order-card, .a-box-group';
   function findOrderCards() {
-    const cards = [...document.querySelectorAll('[data-order-id], .yohtmlc-order-card, .a-box-group')];
+    const cards = [...document.querySelectorAll(legacyCard)];
+    // Some lists expose only .order-card. Never broaden an existing card's scope.
+    for (const card of document.querySelectorAll('.order-card')) {
+      if (!card.closest(legacyCard) && !card.querySelector(legacyCard) &&
+          card.querySelector('.order-header') && card.querySelector('.delivery-box')) cards.push(card);
+    }
     return cards.filter((card) => !cards.some((parent) => parent !== card && parent.contains(card)));
   }
 
   function packageLinks() {
     const seen = new Map();
     for (const card of findOrderCards()) {
-      for (const link of card.querySelectorAll('a[href]')) {
+      const header = !card.matches(legacyCard) && card.querySelector('.order-header');
+      const headerIds = header ? orderIds(header.innerText) : null;
+      if (header) {
+        const details = header.querySelectorAll('a[href*="order-details"]');
+        if (card.querySelectorAll('.order-header').length !== 1 || headerIds.length !== 1 || details.length !== 1 ||
+            !sameOrderDetails(absoluteUrl(details[0].href), headerIds[0])) continue;
+      }
+      for (const link of card.querySelectorAll(header ? '.delivery-box a[href]' : 'a[href]')) {
         if (!isTrackingLink(link)) continue;
         const owner = link.closest('[data-order-id], .yohtmlc-order-card') || card;
-        const ids = orderIds(owner.getAttribute('data-order-id') || owner.innerText);
+        const ids = headerIds || orderIds(owner.getAttribute('data-order-id') || owner.innerText);
         const fallbackOrder = ids.length === 1 ? ids[0] : '';
         const url = sameOrigin(link.href);
         if (!url) continue;
+        const target = packageTarget(absoluteUrl(url), fallbackOrder);
+        if (target === null || (header && !target)) continue;
         if (!seen.has(url)) seen.set(url, { url, fallbackOrder });
         else if (seen.get(url).fallbackOrder !== fallbackOrder) seen.get(url).fallbackOrder = '';
       }
@@ -790,6 +807,26 @@
 
   // A scoped check never reads order details, creates packages or changes the ledger.
   const trackingChecks = new WeakMap();
+
+  // Legacy routes have no scoped ID. An invalid scoped ID must not fall back to them.
+  function packageTarget(url, fallbackOrder) {
+    if (!url || url.username || url.password) return null;
+    if (!/^\/(?:gp\/)?progress-tracker\/package\/?$/.test(url.pathname) ||
+        ![...url.searchParams.keys()].some(name => /^orderid$/i.test(name))) return '';
+    const order = trackerOrderId(url);
+    if (!order || (fallbackOrder && order !== fallbackOrder) || !trackerGroup(url)) return null;
+    return order;
+  }
+
+  function verifyPackageLink(doc, link) {
+    const order = packageTarget(absoluteUrl(link.url), link.fallbackOrder);
+    if (order === null) return { issue: 'mismatch' };
+    if (!order) return null;
+    // A missing detail link can only preserve the original order card as a clue.
+    if (link.fallbackOrder && !doc.querySelector('a[href*="order-details"]')) return { issue: 'unverified' };
+    return checkedDelivery(doc, order);
+  }
+
   function checkedDelivery(doc, order, batch) {
     const fields = doc.querySelectorAll('.pt-delivery-card-trackingId');
     if (fields.length > 1) return { issue: 'multiple' };
@@ -1300,6 +1337,8 @@
         if (link.current) attempted++;
         const tracking = trackingFromDeliveryCard(doc);
         if (!validTrack(tracking)) throw new AmazonPageError('未显示有效物流号，请在发货后重试');
+        if (verifyPackageLink(doc, link)?.issue === 'mismatch')
+          throw new AmazonPageError('订单关联待复核，已跳过此包裹，未读取订单详情。');
         const { items, amount, orderDiagnostics } = await resolveAmount(doc, cache, guard);
         guard();
         const order = packageOrders(doc, link.fallbackOrder);
@@ -2049,7 +2088,7 @@
   }
 
   // Browser UI and userscript storage
-  const VERSION = '1.3.9';
+  const VERSION = '1.3.11';
   const legacyId = 'mod-local-reconciliation';
   if (document.querySelector('[data-mod-reconcile-version="' + VERSION + '"]')) return;
   const amazon = location.hostname === 'www.amazon.com';
@@ -2289,12 +2328,23 @@
       // are not evidence of a single receipt. Flag only the matching candidate.
       function suspectWrap(raw) {
         if (!/\s/.test(raw)) return;
-        let previous = '';
-        for (const part of String(raw || '').trim().split(/\s+/)) {
-          const id = normalizeTracking(part);
-          if (previous && validTrack(id) && /^(?:1Z[A-Z0-9]{16}|TBA\d{12}(?:SEE)?|\d{22})$/.test(previous + id))
-            wrapped.add(normalizeTracking(previous + id));
-          previous = validTrack(id) ? id : '';
+        // A wrap may leave fragments shorter than a valid standalone ID.
+        // Retain only bounded suffixes of a single field. Never promote a join to a receipt.
+        let tails = [];
+        for (const part of String(raw).trim().toUpperCase().split(/\s+/)) {
+          // A spaced dash can be its own token. Keep the '---' placeholder as a boundary.
+          if (/^[-\u2010-\u2014]{1,2}$/.test(part)) continue;
+          const token = part.replace(/[-\u2010-\u2014]/g, '');
+          if (!/^[A-Z0-9]{1,22}$/.test(token)) { tails = []; continue; }
+          const next = [];
+          for (const tail of tails) {
+            const joined = tail + token;
+            if (/^(?:1Z[A-Z0-9]{16}|TBA\d{12}(?:SEE)?|\d{22})$/.test(joined))
+              wrapped.add(normalizeTracking(joined));
+            if (joined.length < 22) next.push(joined);
+          }
+          next.push(token);
+          tails = next;
         }
       }
       for (const pack of db.packs || []) {

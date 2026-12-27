@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Amazon 物流号与包裹商品金额助手
 // @namespace    https://github.com/eldridgechen/amazonTrack
-// @version      1.2.18
+// @version      1.2.19
 // @description  从 Amazon 物流详情页精确读取运单号，提供本地复核、导出及 Buying Group 地址分流。
 // @match        https://www.amazon.com/your-orders/*
 // @match        https://www.amazon.com/gp/css/order-history*
@@ -19,7 +19,7 @@
   const BUTTON_ID = 'amazon-tracking-assistant-button';
   const PANEL_ID = 'amazon-tracking-assistant-panel';
   const STORAGE_KEY = 'amazon-tracking-assistant-submissions-v1';
-  const SCRIPT_VERSION = '1.2.18';
+  const SCRIPT_VERSION = '1.2.19';
   const ORDER_RE = /\b\d{3}-\d{7}-\d{7}\b/g;
 
   const text = value => String(value || '').replace(/\s+/g, ' ').trim();
@@ -53,13 +53,13 @@
       stopped: 'Stopped for sign-in, verification, a limit, interruption or page change. Completed {count} packages. Not attempted: {remaining} package pages. Check Amazon before reading again.',
       title: 'Amazon Package Workbench', close: 'Close', language: 'Language', system: 'System language',
       overview: 'Read {visited} of {total} candidate package pages; found {count} tracking numbers; {errors} errors.',
-      warning: 'Tracking numbers come only from .pt-delivery-card-trackingId. Review means fallback order association. Submitted (local) is not a platform receipt.',
+      warning: 'Tracking numbers come only from .pt-delivery-card-trackingId. Review means fallback or conflicting order details. Submitted (local) is not a platform receipt.',
       amountHelp: 'Package item total = confirmed item unit prices × package quantities (USD); excludes tax, shipping and order-level adjustments. Missing prices or ambiguous matches remain unidentified.',
       groupingHelp: 'Items are grouped by model, ignoring recognized colors and storage sizes. Expand to review original names and quantities. Unknown models keep their original names.',
       routing: 'Route by address · JSON', routingAlias: 'Export {count} selected packages with shipping addresses and order details for local routing. Keep this file private. Enter the same browser alias used for imports.',
       routingInvalid: 'Use 1–32 letters, digits, periods, underscores or hyphens.', routingEmpty: 'Select a package first.',
       marksError: 'Local submission records could not be verified. Check browser storage before continuing.',
-      excluded: 'Skipped {count} tracking numbers marked submitted locally.',
+      excluded: 'Skipped {count} locally marked or unverified tracking numbers.',
       filter: 'Filter tracking, order or item', copyNumbers: 'Copy tracking numbers', copyTable: 'Copy TSV', csv: 'Export CSV', diagnostic: 'Copy diagnostics',
       tracking: 'Tracking number', orders: 'Linked orders', items: 'Associated items', amount: 'Package item total (USD)', orderState: 'Order association', submission: 'Submission status',
       confirmed: 'Confirmed', review: 'Needs review', unknown: 'Unidentified', notFound: 'Not found',
@@ -94,12 +94,12 @@
       stopped: '登录、验证、访问限制、读取中断或页面变化，已停止。已完成 {count} 个包裹，未尝试 {remaining} 个物流页。请先在 Amazon 核对，再手动读取。',
       title: 'Amazon 物流工作台', close: '关闭', language: '语言', system: '跟随系统',
       overview: '候选物流页 {total} 个，成功读取 {visited} 个，识别 {count} 个单号；异常 {errors} 个。',
-      warning: '仅从 .pt-delivery-card-trackingId 读取单号。“待复核”表示订单卡回退关联；“已报单（本地）”不是平台成功回执。',
+      warning: '仅从 .pt-delivery-card-trackingId 读取单号。“待复核”表示仅有订单卡关联或关联有冲突；“已报单（本地）”不是平台成功回执。',
       amountHelp: '运单商品总额＝已确认商品单价 × 本包裹数量（USD）；不含税费、运费及订单级调整。缺价或匹配不唯一时显示待识别。',
       groupingHelp: '物品按型号合并，忽略已识别的颜色和容量；展开可复核原始名称及数量。无法识别型号时保留原名。',
       routing: '按地址分流 · JSON', routingAlias: '将选中的 {count} 个包裹交给本机工作台核对 Buying Group 等平台。文件含收货地址和订单明细，请私下保管。输入与导入时相同的浏览器来源别名。',
       routingInvalid: '别名限 1–32 位文字、数字、点、下划线或短横线。', routingEmpty: '请先勾选包裹。',
-      marksError: '无法核实本地报单记录，请先检查浏览器存储。', excluded: '已排除 {count} 个本地标为已报单的单号。',
+      marksError: '无法核实本地报单记录，请先检查浏览器存储。', excluded: '已排除 {count} 个本地已标记或关联待复核的单号。',
       filter: '筛选物流号、订单号或物品', copyNumbers: '复制单号', copyTable: '复制 TSV', csv: '导出 CSV', diagnostic: '复制诊断报告',
       tracking: '物流号', orders: '关联订单', items: '关联物品', amount: '运单商品总额（USD）', orderState: '订单关联', submission: '报单状态',
       confirmed: '已确认', review: '待复核', unknown: '待识别', notFound: '未找到',
@@ -134,12 +134,12 @@
       stopped: '登入、驗證、存取限制、讀取中斷或頁面變更，已停止。已完成 {count} 個包裹，未嘗試 {remaining} 個物流頁。請先在 Amazon 核對，再手動讀取。',
       title: 'Amazon 物流工作台', close: '關閉', language: '語言', system: '跟隨系統',
       overview: '候選物流頁 {total} 個，成功讀取 {visited} 個，識別 {count} 個單號；異常 {errors} 個。',
-      warning: '僅從 .pt-delivery-card-trackingId 讀取單號。「待複核」表示訂單卡回退關聯；「已報單（本機）」不是平台成功回執。',
+      warning: '僅從 .pt-delivery-card-trackingId 讀取單號。「待複核」表示僅有訂單卡關聯或關聯有衝突；「已報單（本機）」不是平台成功回執。',
       amountHelp: '運單商品總額＝已確認商品單價 × 本包裹數量（USD）；不含稅費、運費及訂單級調整。缺價或配對不唯一時顯示待識別。',
       groupingHelp: '物品按型號合併，忽略已識別的顏色和容量；展開可複核原始名稱及數量。無法識別型號時保留原名。',
       routing: '按地址分流 · JSON', routingAlias: '將選取的 {count} 個包裹交給本機工作台核對 Buying Group 等平台。檔案含收貨地址和訂單明細，請妥善保管。輸入與匯入時相同的瀏覽器來源別名。',
       routingInvalid: '別名限 1–32 位文字、數字、點、底線或短橫線。', routingEmpty: '請先勾選包裹。',
-      marksError: '無法核實本機報單記錄，請先檢查瀏覽器儲存空間。', excluded: '已排除 {count} 個本機標為已報單的單號。',
+      marksError: '無法核實本機報單記錄，請先檢查瀏覽器儲存空間。', excluded: '已排除 {count} 個本機已標記或關聯待複核的單號。',
       filter: '篩選物流號、訂單號或物品', copyNumbers: '複製單號', copyTable: '複製 TSV', csv: '匯出 CSV', diagnostic: '複製診斷報告',
       tracking: '物流號', orders: '關聯訂單', items: '關聯物品', amount: '運單商品總額（USD）', orderState: '訂單關聯', submission: '報單狀態',
       confirmed: '已確認', review: '待複核', unknown: '待識別', notFound: '未找到',
@@ -226,21 +226,36 @@
       /^track (?:your )?(?:package|shipment|order)$/i.test(text(link.innerText));
   }
 
+  const legacyCard = '[data-order-id], .yohtmlc-order-card, .a-box-group';
   function findOrderCards() {
-    const cards = [...document.querySelectorAll('[data-order-id], .yohtmlc-order-card, .a-box-group')];
+    const cards = [...document.querySelectorAll(legacyCard)];
+    // Some lists expose only .order-card. Never broaden an existing card's scope.
+    for (const card of document.querySelectorAll('.order-card')) {
+      if (!card.closest(legacyCard) && !card.querySelector(legacyCard) &&
+          card.querySelector('.order-header') && card.querySelector('.delivery-box')) cards.push(card);
+    }
     return cards.filter(card => !cards.some(parent => parent !== card && parent.contains(card)));
   }
 
   function packageLinks() {
     const seen = new Map();
     for (const card of findOrderCards()) {
-      for (const link of card.querySelectorAll('a[href]')) {
+      const header = !card.matches(legacyCard) && card.querySelector('.order-header');
+      const headerIds = header ? orderIds(header.innerText) : null;
+      if (header) {
+        const details = header.querySelectorAll('a[href*="order-details"]');
+        if (card.querySelectorAll('.order-header').length !== 1 || headerIds.length !== 1 || details.length !== 1 ||
+            !sameOrderDetails(absoluteUrl(details[0].href), headerIds[0])) continue;
+      }
+      for (const link of card.querySelectorAll(header ? '.delivery-box a[href]' : 'a[href]')) {
         if (!isTrackingLink(link)) continue;
         const owner = link.closest('[data-order-id], .yohtmlc-order-card') || card;
-        const ids = orderIds(owner.getAttribute('data-order-id') || owner.innerText);
+        const ids = headerIds || orderIds(owner.getAttribute('data-order-id') || owner.innerText);
         const fallbackOrder = ids.length === 1 ? ids[0] : '';
         const url = sameOrigin(link.href);
         if (!url) continue;
+        const target = packageTarget(absoluteUrl(url), fallbackOrder);
+        if (target === null || (header && !target)) continue;
         const box = link.closest('.delivery-box');
         const states = box?.querySelectorAll('.yohtmlc-shipment-status-primaryText');
         const progress = fallbackOrder && recentTracker(url, fallbackOrder) && states?.length === 1 ?
@@ -912,6 +927,26 @@
 
   // A scoped check never reads order details, creates packages or changes the ledger.
   const trackingChecks = new WeakMap();
+
+  // Legacy routes have no scoped ID. An invalid scoped ID must not fall back to them.
+  function packageTarget(url, fallbackOrder) {
+    if (!url || url.username || url.password) return null;
+    if (!/^\/(?:gp\/)?progress-tracker\/package\/?$/.test(url.pathname) ||
+        ![...url.searchParams.keys()].some(name => /^orderid$/i.test(name))) return '';
+    const order = trackerOrderId(url);
+    if (!order || (fallbackOrder && order !== fallbackOrder) || !trackerGroup(url)) return null;
+    return order;
+  }
+
+  function verifyPackageLink(doc, link) {
+    const order = packageTarget(absoluteUrl(link.url), link.fallbackOrder);
+    if (order === null) return { issue: 'mismatch' };
+    if (!order) return null;
+    // A missing detail link can only preserve the original order card as a clue.
+    if (link.fallbackOrder && !doc.querySelector('a[href*="order-details"]')) return { issue: 'unverified' };
+    return checkedDelivery(doc, order);
+  }
+
   function checkedDelivery(doc, order, batch) {
     const fields = doc.querySelectorAll('.pt-delivery-card-trackingId');
     if (fields.length > 1) return { issue: 'multiple' };
@@ -1152,6 +1187,7 @@
       progress: JSON.stringify(old.progress) === JSON.stringify(row.progress) ? old.progress : null,
       detail: JSON.stringify(old.detail) === JSON.stringify(row.detail) ? old.detail : { conflict: true },
       destination: compatibleDestination([old.destination, row.destination]),
+      associationHold: old.associationHold || row.associationHold,
       itemConflict: old.itemConflict || !agrees };
   }
 
@@ -1439,9 +1475,18 @@
           diagnostics.push({ page: visited, ...itemDiagnostics(doc) });
           const tracking = trackingFromDeliveryCard(doc);
           if (!tracking) { missingTrackingField++; continue; }
+          const verified = verifyPackageLink(doc, link);
+          if (verified?.issue === 'mismatch') {
+            incomplete = true;
+            errors.push(MESSAGES[locale()].trackingLabels.mismatch);
+            byTracking.set(tracking, mergePackageRow(byTracking.get(tracking), {
+              tracking, orders: [], orderConfidence: '待复核', destination: '', items: [],
+              state: '待识别', amount: null, progress: null, detail: null, associationHold: true
+            }));
+            continue;
+          }
           const orderResult = packageOrders(doc, link.fallbackOrder);
-          const scopedOrder = link.current ? trackerOrderId(absoluteUrl(link.url)) : link.fallbackOrder;
-          const verified = scopedOrder && recentTracker(link.url, scopedOrder) && checkedDelivery(doc, scopedOrder);
+          if (verified?.issue) incomplete = true;
           const value = await resolveAmount(doc, orderCache, guard);
           guard();
           diagnostics[diagnostics.length - 1].orders = value.orderDiagnostics;
@@ -1452,6 +1497,7 @@
           }
           byTracking.set(tracking, mergePackageRow(byTracking.get(tracking), {
             tracking, orders: orderResult.ids, orderConfidence: orderResult.confidence,
+            associationHold: !!verified?.issue,
             progress: verified?.tracking === tracking ? link.progress : null,
             detail: verified?.tracking === tracking ? verified.detail : null,
             destination: packageAddress(doc, orderResult.ids, orderCache), ...value
@@ -1551,7 +1597,7 @@
       feedback.setAttribute('role', 'status');
       const copyNumbers = make('button', t('copyNumbers'));
       copyNumbers.onclick = () => withMarks(list => {
-        const ids = list.filter(row => row.submissionState === 'pending').map(row => row.tracking);
+        const ids = list.filter(row => row.submissionState === 'pending' && !row.associationHold).map(row => row.tracking);
         const count = list.length - ids.length;
         feedback.textContent = count ? t('excluded', { count }) : '';
         if (!ids.length) return window.alert(feedback.textContent || t('routingEmpty'));
@@ -1602,7 +1648,7 @@
         const confidence = make('td', stateLabel(row.orderConfidence)); if (row.orderConfidence === '待复核') confidence.style.color = '#8a4b00'; tr.append(confidence);
         const status = submissionCode(saved, row.tracking), statusCell = make('td'); statusCell.append(make('span', stateLabel(status)), make('br'));
         const mark = make('button', t(status === 'submitted' ? 'markPending' : 'markSubmitted'));
-        mark.disabled = !saved;
+        mark.disabled = !saved || !!row.associationHold;
         mark.onclick = () => { toggleSubmission(row.tracking, status); render(); };
         statusCell.append(mark); tr.append(statusCell); body.append(tr);
       }
