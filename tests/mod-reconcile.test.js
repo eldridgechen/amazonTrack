@@ -565,3 +565,42 @@ test('MOD 已有分段收货号与来源包裹按同号核对，多号仍需拆�
   assert.equal(result[0].orders.length, 1);
   assert.equal(result[0].received, 4);
 });
+
+test('MOD 多号待拆分时仅相关导出包裹需复核，不分配收货数量、不改底账', () => {
+  const first = '9400000000000000000001', second = 'TBA000000000002';
+  const packs = [first, second, p.tracking].map(tracking => ({ ...p, tracking }));
+  for (const raw of [
+    first.match(/.{1,4}/g).join('-') + '／tba 0000 0000 0002SEE',
+    first.slice(0, 9) + '\n' + first.slice(9) + '、' + second,
+    first + '|' + second.toLowerCase() + 'SEE',
+  ]) {
+    const multi = parseRow({ ...row, 'TRACKING NUMBERS': raw }, 'lines');
+    assert.equal(multi.tracking, '');
+    const input = { ...db, packs, lines: [multi], linesAt: 'today', ordersAt: 'today' };
+    const before = structuredClone(input);
+    const groups = structuredClone(reconcile(input));
+    assert.deepEqual(groups.slice(0, 3).map(g => g.packs[0].review), [true, true, false]);
+    assert.deepEqual(groups.map(g => g.received), [null, null, null, 4]);
+    assert.deepEqual(groups.map(g => g.total), [null, null, null, 17000]);
+    assert.equal(groups[3].lines[0].raw, raw);
+    assert.deepEqual(structuredClone(input), before);
+    const cancelled = reconcile({ ...input, lines: [{ ...multi, void: true }] });
+    assert.ok(cancelled.every(g => g.packs[0].review === false));
+  }
+});
+
+test('MOD 旧库分段物流号的子行与导出分组统一，原文和缓存保持不变', () => {
+  const tracking = '1Z0000000000000001';
+  const formatted = '1Z 000000 00 00000001';
+  const input = { ...db, packs: [{ ...p, tracking: formatted.replaceAll(' ', '-') }],
+    lines: [{ ...line, tracking: formatted, raw: formatted }],
+    orders: [{ id: '91', tracking: formatted.toLowerCase(), status: 'RECEIVED' }] };
+  const before = structuredClone(input);
+  const groups = reconcile(input);
+  assert.equal(groups.length, 1);
+  const group = groups[0];
+  for (const field of ['packs', 'orders', 'lines']) assert.equal(group[field][0].tracking, tracking);
+  assert.equal(group.lines[0].raw, formatted);
+  assert.equal(group.received, 4);
+  assert.deepEqual(structuredClone(input), before);
+});

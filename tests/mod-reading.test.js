@@ -332,6 +332,26 @@ function panel() {
   return { f, document, root, button, press: label => button(label).onclick() };
 }
 
+test('MOD 收货行待拆分时面板不能将相关号提示为未见报单或收货', async () => {
+  const { f, root, press } = panel();
+  const destination = '123 TEST RD UNIT C5 SAMPLE DE 19701';
+  const tracking = orders[0].TRACKING;
+  const pack = { source: 'A', tracking, orders: ['100-0000000-0000001'], review: false, destination,
+    items: [{ asin: 'B000000001', name: 'Demo', price: 10, quantity: 1 }], amount: 10 };
+  f.db = { ...f.db, packs: [pack], locations: [{ id: '1', key: destination }], ordersAt: 'today', linesAt: 'today',
+    lines: [{ id: '7', receipt: '8', tracking: '', raw: tracking + '/' + orders[1].TRACKING,
+      name: 'Demo', total: 2000, qty: 2, verified: true, void: false }] };
+  const before = structuredClone(f.db);
+  await press('MOD 对账');
+  const entry = [...root.querySelectorAll('summary')].find(node => node.textContent.includes(tracking));
+  assert.ok(entry);
+  assert.match(entry.textContent, /待复核/);
+  assert.doesNotMatch(entry.textContent, /未见报单或收货/);
+  assert.deepEqual(f.db, before);
+  assert.equal(f.writes, 0);
+  assert.deepEqual(f.clicks, []);
+});
+
 test('L04/L05 真实面板复用、单次重读、中止与关闭保护，切换筛选使复用失效', async () => {
   const { f, root, button, press, document } = panel();
   await press('MOD 对账');

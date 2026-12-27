@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MOD 对账助手 · Amazon 多账号
 // @namespace    https://github.com/eldridgechen/amazonTrack/mod
-// @version      1.3.12
+// @version      1.3.13
 // @description  采集 Amazon 包裹，核对 MaxOutDeals 收货，支持本机按地址分流至 Buying Group
 // @match        https://www.amazon.com/your-orders/*
 // @match        https://www.amazon.com/gp/css/order-history*
@@ -30,6 +30,9 @@
   const pendingStates = new Set([undefined, 'pending', '待报单', '待報單', 'Pending submission']);
   const submissionHold = row => !!(row.sourceSubmitted || row.submitted || !pendingStates.has(row.submissionState));
 
+  const carrierPattern = /1Z[A-Z0-9]{16}|TBA\d{12}(?:SEE)?|\d{22}/.source;
+  const carrierId = new RegExp('^(?:' + carrierPattern + ')$');
+  const carrierPair = new RegExp('^(' + carrierPattern + ')(' + carrierPattern + ')$');
   function normalizeTracking(value) {
     let id = String(value || '').trim().toUpperCase();
     // The MOD table uses a standalone placeholder between independent values.
@@ -37,8 +40,8 @@
     // Only normalize a complete known carrier number. Never fuse columns or two IDs.
     if (id.length <= 54 && /^[A-Z0-9].*[A-Z0-9]$/.test(id)) {
       const compact = id.replace(/[- \u00a0\u2009\u202f\u2010-\u2014]/g, '');
-      if (/^(?:1Z[A-Z0-9]{16}|TBA\d{12}(?:SEE)?|\d{22}){2}$/.test(compact)) return '';
-      if (id !== compact && /^(?:1Z[A-Z0-9]{16}|TBA\d{12}(?:SEE)?|\d{22})$/.test(compact)) {
+      if (carrierPair.test(compact)) return '';
+      if (id !== compact && carrierId.test(compact)) {
         if (/^\d{8,}[ \u00a0\u2009\u202f]+\d{8,}$/.test(id)) return '';
         id = compact;
       }
@@ -2046,10 +2049,68 @@
     for (const r of rows) {
       const k = key === 'tracking' ? normalizeTracking(r[key]) : r[key];
       if (!m.has(k)) m.set(k, []);
-      m.get(k).push(r);
+      // A legacy row can still store the formatted number. The desktop importer
+      // checks every child against its group. Keep the raw field and cache intact.
+      m.get(k).push(key === 'tracking' && k && k !== r.tracking ? { ...r, tracking: k } : r);
     }
     return m;
   }
+  // MOD table text may flatten a hard wrap into a space. Two short values
+  // are not evidence of a single receipt. Flag only the matching candidate.
+  function suspectWrap(raw, wrapped) {
+    // A glued pair is not an exact match. Only hold it when both whole IDs fit.
+    const value = String(raw || '').trim().toUpperCase();
+    if (value.length >= 30 && !/\s---\s/.test(value)) {
+      const pair = value.replace(/[-\s\u2010-\u2014]/g, '').match(carrierPair);
+      if (pair) {
+        wrapped.add(normalizeTracking(pair[1]));
+        wrapped.add(normalizeTracking(pair[2]));
+      }
+    }
+    if (!/\s/.test(value)) return;
+    // A wrap may leave fragments shorter than a valid standalone ID.
+    // Retain only bounded suffixes of a single field. Never promote a join to a receipt.
+    let tails = [];
+    for (const part of value.split(/\s+/)) {
+      // A spaced dash can be its own token. Keep the '---' placeholder as a boundary.
+      if (/^[-\u2010-\u2014]{1,2}$/.test(part)) continue;
+      const token = part.replace(/[-\u2010-\u2014]/g, '');
+      if (!/^[A-Z0-9]{1,22}$/.test(token)) { tails = []; continue; }
+      const next = [];
+      for (const tail of tails) {
+        const joined = tail + token;
+        if (carrierId.test(joined))
+          wrapped.add(normalizeTracking(joined));
+        if (joined.length < 22) next.push(joined);
+      }
+      next.push(token);
+      tails = next;
+    }
+  }
+
+  function receiptHolds(lines, exact = new Set()) {
+    const wrapped = new Set();
+    for (const line of lines) {
+      if (line.void === true) continue;
+      if (line.tracking) {
+        exact.add(normalizeTracking(line.tracking));
+        suspectWrap(line.tracking, wrapped);
+      }
+      // Only TRACKING NUMBERS. Punctuation separates IDs, but a newline can split one ID.
+      // Never assign quantities or money to the members of an unresolved receipt.
+      for (const field of String(line.raw || '').split(/[,;，；、/／|｜·•]+/)) {
+        suspectWrap(field, wrapped);
+        for (const group of field.split(/[\r\n]+/)) {
+          for (const part of [group, ...group.split(/\s+/)]) {
+            const id = normalizeTracking(part);
+            if (validTrack(id)) exact.add(id);
+          }
+        }
+      }
+    }
+    return { exact, wrapped };
+  }
+
   function reconcile(db) {
     const eligible = db.packs.filter((p) => route(p, db.locations) === '寄往 MOD');
     const excluded = group(
@@ -2062,9 +2123,14 @@
         'tracking',
       ),
       o = group(db.orders, 'tracking');
+    // A multi-number receipt stays in its own group. Protect older desktop clients
+    // that cannot recognize spaced identifiers in the raw unassigned line.
+    const unassigned = receiptHolds(b.get('') || []);
     const result = [];
     for (const tracking of new Set([...a.keys(), ...b.keys(), ...o.keys()])) {
-      const packs = a.get(tracking) || [],
+      const related = a.get(tracking) || [];
+      const review = unassigned.exact.has(tracking) || unassigned.wrapped.has(tracking);
+      const packs = review ? related.map(p => ({ ...p, review: true })) : related,
         lines = b.get(tracking) || [],
         orders = o.get(tracking) || [];
       const items = packs.flatMap((p) => p.items),
@@ -2124,7 +2190,7 @@
   }
 
   // Browser UI and userscript storage
-  const VERSION = '1.3.12';
+  const VERSION = '1.3.13';
   const legacyId = 'mod-local-reconciliation';
   if (document.querySelector('[data-mod-reconcile-version="' + VERSION + '"]')) return;
   const amazon = location.hostname === 'www.amazon.com';
@@ -2359,54 +2425,16 @@
       if (!marks) return null;
       // Compare only tracking numbers already in this script's snapshot.
       // A match blocks a candidate without exporting any MOD receipt fields.
-      const held = marks.submitted, wrapped = new Set();
-      // MOD table text may flatten a hard wrap into a space. Two short values
-      // are not evidence of a single receipt. Flag only the matching candidate.
-      function suspectWrap(raw) {
-        if (!/\s/.test(raw)) return;
-        // A wrap may leave fragments shorter than a valid standalone ID.
-        // Retain only bounded suffixes of a single field. Never promote a join to a receipt.
-        let tails = [];
-        for (const part of String(raw).trim().toUpperCase().split(/\s+/)) {
-          // A spaced dash can be its own token. Keep the '---' placeholder as a boundary.
-          if (/^[-\u2010-\u2014]{1,2}$/.test(part)) continue;
-          const token = part.replace(/[-\u2010-\u2014]/g, '');
-          if (!/^[A-Z0-9]{1,22}$/.test(token)) { tails = []; continue; }
-          const next = [];
-          for (const tail of tails) {
-            const joined = tail + token;
-            if (/^(?:1Z[A-Z0-9]{16}|TBA\d{12}(?:SEE)?|\d{22})$/.test(joined))
-              wrapped.add(normalizeTracking(joined));
-            if (joined.length < 22) next.push(joined);
-          }
-          next.push(token);
-          tails = next;
-        }
-      }
+      const { exact: held, wrapped } = receiptHolds(db.lines || [], marks.submitted);
       for (const pack of db.packs || []) {
         if (submissionHold(pack)) {
           held.add(normalizeTracking(pack.tracking));
-          suspectWrap(pack.tracking);
+          suspectWrap(pack.tracking, wrapped);
         }
       }
       for (const order of db.orders || []) {
         held.add(normalizeTracking(order.tracking));
-        suspectWrap(order.tracking);
-      }
-      for (const line of db.lines || []) {
-        if (line.void === true) continue;
-        if (line.tracking) {
-          held.add(normalizeTracking(line.tracking));
-          suspectWrap(line.tracking);
-        }
-        for (const raw of String(line.raw || '').split(/[,;]+/)) suspectWrap(raw);
-        for (const group of String(line.raw || '').split(/[,;\r\n]+/)) {
-          // Also check a formatted single number before testing individual tokens.
-          for (const part of [group, ...group.split(/\s+/)]) {
-            const id = normalizeTracking(part);
-            if (validTrack(id)) held.add(id);
-          }
-        }
+        suspectWrap(order.tracking, wrapped);
       }
       return { exact: held, wrapped };
     }
@@ -2430,7 +2458,7 @@
       say('已生成 ' + packs.length + ' 个包裹，无物流原始记录 ' + pendingCount(pending) +
         '。其中 ' + addressed + ' 个有收货地址。' +
         (blocked ? blocked + ' 个与本地报单标记或 MOD 记录同号，已列为待复核。' : '') +
-        (wrapped ? wrapped + ' 个本地单号疑似断行，已列为待复核。' : '') +
+        (wrapped ? wrapped + ' 个本地单号疑似断行或粘连，已列为待复核。' : '') +
         '请在本机工作台打开「按地址分流」核对。');
     });
     const inHistory = /\/(?:order-history|your-orders)(?:\/?$|\/orders(?:\/|$))/i.test(location.pathname);
@@ -2441,7 +2469,7 @@
         verification: '已停止。请在 Amazon 完成人机验证，再核对本页物流。未自动重试。',
         stopped: '已停止。请检查登录、人机验证、访问限制或订单页面变化。未自动重试。',
         multiple: '多条物流字段，待复核', missing: '未显示物流号', invalid: '物流号格式待复核', mismatch: '关联待复核',
-        wrapped: '本地单号疑似断行，暂停报单，请复核', held: '本地同号，已拦截', unknown: '本地记录不可用，暂停报单', pending: '待核对平台历史', merged: '同号合并',
+        wrapped: '本地单号疑似断行或粘连，暂停报单，请复核', held: '本地同号，已拦截', unknown: '本地记录不可用，暂停报单', pending: '待核对平台历史', merged: '同号合并',
         order: '订单', logistics: '物流', unconfirmed: '进度待核', placed: '已下单', preparing: '准备发货', unshipped: '待发货', shipped: '已发货',
         eta: '预计送达', unscheduled: '日期待定', late: '延误', transit: '运输中', out: '派送中', delivered: 'Amazon 显示送达',
         group: ' 组', units: ' 件', unknownUnits: '件数待核', waiting: '待核单号',
@@ -2880,10 +2908,11 @@
       const d = el(list, 'details'),
         s = el(d, 'summary'),
         a = r.packs[0];
+      const status = a?.review && /^未见(报单或)?收货$/.test(r.status) ? '订单待复核' : r.status;
       el(
         s,
         'b',
-        amazon ? (a.review ? '订单待复核' : '已采集') : r.status,
+        amazon ? (a.review ? '订单待复核' : '已采集') : status,
         r.status === '数量与型号一致' || amazon ? 'ok' : '',
       );
       el(s, 'span', r.tracking || '待拆分');

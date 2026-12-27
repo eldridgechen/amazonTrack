@@ -1184,6 +1184,64 @@ for (const mod of [false, true]) {
   });
 
   if (mod) {
+    test('MOD 并列运单在只读核对和来源导出均拦截，作废、独立片段和无关包裹除外', async () => {
+      const page = checkSetup(latestCard(1, [[4]]));
+      page.response = () => ({ body: shippedTracker(1) });
+      // A deferred URL cleanup should not advance this immediate sequence past the cache TTL.
+      page.onWait = ms => { if (ms === 30000) page.advance(-ms); };
+      const db = page.values['mod-offline-v1'];
+      db.packs = [postNumber, number(2), number(3)].map(tracking => ({
+        source: 'A', tracking, orders: [order(1)], amount: 10, review: false,
+        items: [{ asin: 'B000000001', name: 'Example tablet', price: 10, quantity: 1 }],
+      }));
+      const download = [...page.shadow().querySelectorAll('button')].find(b => b.textContent === '导出此来源');
+      for (const sep of ['/', '|', '，', '；', '、', '／', '｜', '·', ',', ';']) {
+        const raw = number(2).toLowerCase() + 'SEE' + sep + postNumber.match(/.{1,4}/g).join('-');
+        db.lines = [{ raw, tracking: '', void: false, receipt: 'private-receipt' }];
+        const before = structuredClone(db);
+        await page.check();
+        assert.match(page.result(), /本地同号，已拦截/);
+        assert.match(page.result(), /平台收货 · 待确认/);
+        await download.onclick();
+        assert.deepEqual(page.downloads.at(-1).packs.map(p => p.review), [true, true, false]);
+        assert.doesNotMatch(JSON.stringify(page.downloads.at(-1)), /private-receipt|SEE/);
+        assert.deepEqual(db, before);
+        db.lines[0].void = true;
+        db.lines.push({ raw: postNumber.slice(0, 9) + sep + postNumber.slice(9) });
+        await page.check();
+        assert.match(page.result(), /待核对平台历史/);
+        await download.onclick();
+        assert.deepEqual(page.downloads.at(-1).packs.map(p => p.review), [false, false, false]);
+      }
+      assert.equal(page.log.length, 1);
+      assert.deepEqual(page.writes, []);
+    });
+
+    test('MOD 粘连的两个完整运单暂停复核，不按同号或收货处理，也不从任意文本截号', async () => {
+      const page = checkSetup(latestCard(1, [[4]]));
+      page.response = () => ({ body: shippedTracker(1) });
+      const db = page.values['mod-offline-v1'];
+      const ups = '1Z0000000000000001';
+      db.packs = [postNumber, number(2), ups, number(3)].map(tracking => ({
+        source: 'A', tracking, orders: [order(1)], amount: 10, review: false,
+        items: [{ asin: 'B000000001', name: 'Example tablet', price: 10, quantity: 1 }],
+      }));
+      const download = [...page.shadow().querySelectorAll('button')].find(b => b.textContent === '导出此来源');
+      for (const sep of ['', '-', '--']) {
+        db.lines = [{ raw: postNumber + sep + number(2) + 'SEE', tracking: '' },
+          { raw: ups + sep + postNumber, tracking: '' }];
+        await page.check();
+        assert.match(page.result(), /粘连/);
+        assert.doesNotMatch(page.result(), /本地同号|待核对平台历史/);
+        await download.onclick();
+        assert.deepEqual(page.downloads.at(-1).packs.map(p => p.review), [true, true, true, false]);
+      }
+      db.lines = [{ raw: 'NOTATRACKING' + postNumber + number(2) }, { raw: ups + 'XYZ' }];
+      await download.onclick();
+      assert.ok(page.downloads.at(-1).packs.every(p => !p.review));
+      assert.deepEqual(page.writes, []);
+    });
+
     test('MOD 不等长、多段和带连字符的旧断行只暂停对应候选，原文与无关包裹不变', async () => {
       const page = checkSetup(latestCard(1, [[4]]));
       page.response = () => ({ body: shippedTracker(1) });
