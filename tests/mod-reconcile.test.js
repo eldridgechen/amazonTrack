@@ -94,13 +94,10 @@ test('单件佣金按件计入，金额用美分，多个物流号不重复归�
 test('在模拟物流详情页采集，不依赖原油猴脚本', async () => {
   env.location = new URL('https://www.amazon.com/progress-tracker/test');
   env.URL = URL;
-  env.document = parseHTML('<html><body></body></html>').document;
+  env.document = parseHTML('<html><body><div><span class="pt-delivery-card-trackingId">Tracking ID: TBA000001111SEE</span>' +
+    '<ol><li><a href="/dp/B000000001"><img alt="Black"/>4</a></li></ol></div></body></html>').document;
   env.DOMParser = require('linkedom').DOMParser;
-  env.fetch = async () => ({
-    ok: true,
-    text: async () =>
-      '<html><body><div><span class="pt-delivery-card-trackingId">Tracking ID: TBA000001111SEE</span><ol><li><a href="/dp/B000000001"><img alt="Black"/>4</a></li></ol></div></body></html>',
-  });
+  env.fetch = async () => assert.fail('已打开的物流页不能再次请求');
   const result = await extract('A', () => {});
   assert.equal(result.errors.length, 0, result.errors.join());
   assert.equal(result.incoming[0].items[0].quantity, 4);

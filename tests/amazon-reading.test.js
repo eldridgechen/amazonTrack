@@ -85,7 +85,7 @@ function fixture(mod, body, url = history, language = 'zh-CN') {
 test('MOD 旧版同时在场时保留旧入口，新版不重叠，重复注入新版只挂载一次', () => {
   const page = fixture(true, '<div id="mod-local-reconciliation"></div>');
   const legacy = page.document.getElementById('mod-local-reconciliation');
-  const primary = page.shadow().querySelector('#open');
+  const primary = page.document.querySelector('button[slot="launcher"]');
   const source = fs.readFileSync(require.resolve('../mod-reconcile.user.js'), 'utf8');
   const version = source.match(/@version\s+(\S+)/)[1];
   assert.ok(parseInt(primary.style.bottom, 10) >= 132);
@@ -96,6 +96,33 @@ test('MOD 旧版同时在场时保留旧入口，新版不重叠，重复注入�
   assert.equal(page.document.getElementById('mod-local-reconciliation'), legacy);
   assert.deepEqual(page.log, []);
   assert.deepEqual(page.writes, []);
+});
+
+test('Amazon 主按钮仍在也能恢复丢失的预核与物流入口，重复挂载不改旧按钮', () => {
+  const id = 'amazon-tracking-assistant-button';
+  const page = fixture(false, '<button id="' + id + '">Old entry</button>');
+  const source = fs.readFileSync(require.resolve('../amazon-tracking-assistant.user.js'), 'utf8');
+  const version = source.match(/@version\s+(\S+)/)[1];
+  assert.equal(page.document.getElementById(id).textContent, 'Old entry');
+  assert.ok(page.document.getElementById(id + '-precheck'));
+  assert.ok(page.document.getElementById(id + '-latest').title.includes(version));
+  vm.runInNewContext(source, page.context);
+  assert.equal(page.document.querySelectorAll('#' + id + '-latest').length, 1);
+  assert.equal(page.document.querySelectorAll('#' + id + '-precheck').length, 1);
+  assert.deepEqual(page.log, []);
+  assert.deepEqual(page.writes, []);
+});
+
+test('MOD 在 Amazon 显示带版本的入口，仍将账本留在封闭面板', () => {
+  const page = fixture(true, '');
+  const open = page.document.querySelector('button[slot="launcher"]');
+  const version = page.document.querySelector('[data-mod-reconcile-version]').dataset.modReconcileVersion;
+  assert.equal(open.textContent, 'MOD 对账 ' + version);
+  assert.equal(page.document.querySelector('section'), null);
+  open.onclick();
+  assert.equal(page.shadow().querySelector('section').hidden, false);
+  assert.deepEqual(page.writes, []);
+  assert.deepEqual(page.log, []);
 });
 
 for (const mod of [false, true]) {
@@ -273,6 +300,198 @@ for (const mod of [false, true]) {
       page.context.window.prompt = () => { page.marks[number(2)] = { status: 'submitted' }; return 'A'; };
       await page.export();
       assert.deepEqual(page.downloads[0].packs.map(p => p.review), [false, true]);
+    });
+  }
+
+  function checkSetup(body) {
+    const page = setupPrecheck(body);
+    const button = [...page.shadow().querySelectorAll('button')].find(b => b.textContent === '核对最新物流');
+    assert.ok(button, 'missing scoped entry');
+    page.check = () => button.onclick({ isTrusted: true });
+    page.result = () => mod ? page.panel() : page.notes.at(-1);
+    return page;
+  }
+
+  test(prefix + ' 只读核对四单七组，合包不算重复报单，重看时复查本地标记，不读其他订单或明细', async () => {
+    const body = latestCard(1, [[4, 3]]) + latestCard(2, [[4], [4], [4]]) +
+      latestCard(3, [[2], [4, 4, 4]]) + latestCard(4, [[4]]) + latestCard(5, [[8]], 'December 25, 2026');
+    const page = checkSetup(body.replace('pkg=2', 'shipmentId=SHIP000001&amp;packageIndex=1').replaceAll('pkg=', 'itemId='));
+    const questions = [], ids = [];
+    page.context.window.confirm = msg => { questions.push(msg); return true; };
+    page.response = (p, url) => {
+      ids.push(url.searchParams.get('orderId'));
+      const n = ids.length;
+      return { body: n < 3 ? delivery(1, details(1) + details(2)) :
+        n === 3 ? '<p>' + number(8) + '</p>' : n === 4 ? delivery(4, details(5)) :
+        n === 5 ? delivery(5) + delivery(6) : delivery(n, details(n === 6 ? 3 : 4)) };
+    };
+    assert.deepEqual(page.log, []);
+    await page.check();
+    assert.match(questions[0], /December 26, 2026.*4 笔.*7 个/);
+    assert.deepEqual(ids, [1, 2, 2, 2, 3, 3, 4].map(order));
+    assert.deepEqual(page.log, Array(7).fill('/progress-tracker/package'));
+    assert.equal(page.result().split(number(1)).length, 2);
+    assert.match(page.result(), /同号合并/);
+    assert.match(page.result(), /未显示物流号/);
+    assert.match(page.result(), /关联待复核/);
+    assert.match(page.result(), /多条物流字段/);
+    assert.match(page.result(), /待核对平台历史/);
+    assert.doesNotMatch(page.result(), /SEE|SHIP000001|Private|itemId=|https|本地同号/);
+    for (const n of [4, 5, 8]) assert.ok(!page.result().includes(number(n)));
+    page.context.localStorage.getItem = key => key === stateKey ?
+      JSON.stringify({ 'TBA 0000 0000 0001SEE': { status: '已報單（本機）' } }) : null;
+    if (mod) page.values['mod-offline-v1'].lines = [{ raw: 'TBA 0000 0000 0006', void: false }];
+    await page.check();
+    assert.equal(page.log.length, 7);
+    assert.match(page.result(), /本地同号.*拦截/);
+    assert.equal(page.result().split('本地同号').length - 1, mod ? 2 : 1);
+    assert.deepEqual(page.downloads, []);
+    assert.deepEqual(page.writes, []);
+  });
+
+  test(prefix + ' 取消、错误链接或无链接均不发请求，缺乏同单证据不显示单号', async () => {
+    const body = latestCard(1, [[4]]);
+    for (const altered of [body.replace('orderId=', 'orderId=wrong&amp;orderId='),
+      body.replace('/progress-tracker/package', '/progress-tracker/elsewhere'),
+      body.replace('/progress-tracker/package', 'https://other.example/progress-tracker/package'),
+      body.replace(/<a href="\/progress-tracker.*?<\/a>/, '')]) {
+      const page = checkSetup(altered);
+      await page.check();
+      assert.deepEqual(page.log, []);
+    }
+    const page = checkSetup(body);
+    page.context.window.confirm = () => false;
+    await page.check();
+    assert.deepEqual(page.log, []);
+    page.context.window.confirm = () => true;
+    page.response = () => ({ body: delivery(1) });
+    await page.check();
+    assert.match(page.result(), /关联待复核/);
+    assert.ok(!page.result().includes(number(1)));
+    assert.deepEqual(page.writes, []);
+  });
+
+  test(prefix + ' 核对物流遇到验证、限频、账户变化或跳到别的订单即停，不能展示或导出部分结果', async () => {
+    for (const kind of ['challenge', 'rate', 'change', 'redirect', 'stop']) {
+      const page = checkSetup(latestCard(1, [[4], [4], [4]]));
+      page.response = () => {
+        if (page.log.length === 1) return { body: delivery(1, details(1)) };
+        if (kind === 'challenge') return { body: '<h4>Check the box to continue.</h4>' };
+        if (kind === 'rate') return { status: 429 };
+        if (kind === 'redirect') return { url: 'https://www.amazon.com/progress-tracker/package?orderId=' + order(2) };
+        if (kind === 'change') page.document.querySelector('#nav-link-accountList-nav-line-1').textContent = 'Different';
+        if (kind === 'stop') page.stop();
+        return { body: delivery(2, details(1)) };
+      };
+      await page.check();
+      assert.equal(page.log.length, 2);
+      assert.match(page.result(), /已停止/);
+      assert.doesNotMatch(page.result(), /TBA|https/);
+      assert.deepEqual(page.downloads, []);
+      assert.deepEqual(page.writes, []);
+    }
+  });
+
+  test(prefix + ' 发货和送达后仍核对本批次，已取消的配送组不读，预核口径不变', async () => {
+    const states = ['Shipped', 'Out for delivery', 'In transit', 'Delivered yesterday', 'Cancelled'];
+    const page = checkSetup(states.map((label, i) => latestCard(i+1, [[1]]).replace('Arriving Wednesday', label)).join(''));
+    page.response = (p, url) => {
+      const n = Number(url.searchParams.get('orderId').slice(-7));
+      return { body: delivery(n, details(n)) };
+    };
+    await page.preview();
+    assert.deepEqual(page.log, []);
+    await page.check();
+    assert.equal(page.log.length, 4);
+    for (const n of [1, 2, 3, 4]) assert.ok(page.result().includes(number(n)));
+    assert.ok(!page.result().includes(number(5)));
+    assert.deepEqual(page.writes, []);
+  });
+
+  test(prefix + ' 最新核对不跟随重定向，拒绝伪详情链接及不完整的多订单包裹', async () => {
+    const page = checkSetup(latestCard(1, [[1], [2], [3]]));
+    const redirects = [];
+    page.response = (p, url, options) => {
+      redirects.push(options.redirect);
+      const detail = [details(1).replace('order-details', 'fake-order-details'),
+        details(1).replace('orderID=', 'orderID=wrong&amp;orderID='), '<h3>2 orders in this package</h3>' + details(1)];
+      return { body: delivery(8, detail[redirects.length - 1]) };
+    };
+    await page.check();
+    assert.equal(page.result().split('关联待复核').length - 1, 3);
+    assert.doesNotMatch(page.result(), /TBA/);
+    assert.deepEqual(redirects, Array(3).fill('error'));
+    assert.deepEqual(page.writes, []);
+  });
+
+  test(prefix + ' 普通采集也不能把多物流卡的第一个单号分配给所有订单', async () => {
+    const page = setupPrecheck(cards(1));
+    page.response = () => ({ body: delivery(1, details(1)) + delivery(2, details(2)) });
+    await page.read();
+    assert.deepEqual(page.rows(), []);
+    assert.deepEqual(page.log, ['/progress-tracker/1']);
+  });
+
+  test(prefix + ' 最新核对中途换单时停止，换单后的第二次核对不能复用旧号，存储不可读不得放行', async () => {
+    const page = checkSetup(latestCard(1, [[1], [2]]));
+    const changed = () => { page.document.querySelector('.delivery-box a').href += '&vt=changed'; };
+    page.response = () => ({ body: delivery(page.log.length, details(1)) });
+    await page.check();
+    assert.equal(page.log.length, 2);
+    page.context.localStorage.getItem = () => '{';
+    await page.check();
+    assert.match(page.result(), /本地记录不可用/);
+    assert.doesNotMatch(page.result(), /待核对平台历史/);
+    assert.equal(page.log.length, 2);
+    page.context.localStorage.getItem = () => null;
+    changed();
+    page.response = () => { changed(); return { body: delivery(3, details(1)) }; };
+    await page.check();
+    assert.equal(page.log.length, 3);
+    assert.match(page.result(), /已停止/);
+    assert.doesNotMatch(page.result(), /TBA/);
+    assert.deepEqual(page.writes, []);
+  });
+
+  test(prefix + ' 物流核对缓存按页面隔离，连点不并发，换序安全，离页和超时后更新', async () => {
+    const page = checkSetup(latestCard(1, [[2], [1]]));
+    page.response = (p, url) => ({ body: delivery(1 + Number(url.searchParams.get('pkg')), details(1)) });
+    await Promise.all([page.check(), page.check()]);
+    assert.equal(page.log.length, 2);
+    await page.check();
+    assert.equal(page.log.length, 2);
+    page.advance(121000);
+    await page.check();
+    assert.equal(page.log.length, 4);
+    page.listeners.get('pagehide')();
+    await page.check();
+    assert.equal(page.log.length, 6);
+    const card = page.document.querySelector('.order-card');
+    card.append(card.querySelector('.delivery-box'));
+    await page.check();
+    assert.ok(page.result().indexOf(number(2)) < page.result().indexOf(number(1)));
+    assert.deepEqual(page.writes, []);
+  });
+
+  if (mod) {
+    test('MOD 导入包裹的旧版已报状态同样拦截，保留本地记录和其他待报单号', async () => {
+      const page = checkSetup(latestCard(1, [[1], [2], [3]]));
+      page.response = (p, url) => ({ body: delivery(1 + Number(url.searchParams.get('pkg')), details(1)) });
+      const db = page.values['mod-offline-v1'];
+      const pack = { source: 'A', orders: [order(1)], amount: 10, review: false,
+        items: [{ asin: 'B000000001', name: 'Example tablet', price: 10, quantity: 1 }] };
+      db.packs = [{ ...pack, tracking: 'tba 0000 0000 0001SEE', submitted: true },
+        { ...pack, tracking: number(2), submissionState: '已报单（本地）' },
+        { ...pack, tracking: number(3), submissionState: 'pending' }];
+      const before = structuredClone(db);
+      await page.check();
+      assert.equal(page.result().split('本地同号').length - 1, 2);
+      assert.equal(page.result().split('待核对平台历史').length - 1, 1);
+      const exportButton = [...page.shadow().querySelectorAll('button')].find(b => b.textContent === '导出此来源');
+      await exportButton.onclick();
+      assert.deepEqual(page.downloads[0].packs.map(row => row.review), [true, true, false]);
+      assert.deepEqual(db, before);
+      assert.deepEqual(page.writes, []);
     });
   }
 
@@ -695,6 +914,15 @@ for (const mod of [false, true]) {
     await page.read();
     await page.read();
     assert.equal(page.log.length, 2);
+  });
+
+  test(prefix + ' 已打开的包裹页缺号或多卡时，不能重读原页或采集推荐的订单', async () => {
+    for (const body of ['<p>Preparing to ship</p>', delivery(1) + delivery(2), '<span class="pt-delivery-card-trackingId">TBA</span>']) {
+      const page = fixture(mod, body + cards(2), 'https://www.amazon.com/progress-tracker/package?orderId=' + order(6));
+      await page.read();
+      assert.deepEqual(page.log, []);
+      assert.deepEqual(page.rows(), []);
+    }
   });
 
   test(prefix + ' L04 物流页无订单链接时零请求，离开页面后返回不自动使用旧快照', async () => {

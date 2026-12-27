@@ -9,7 +9,7 @@ const { normalizeTracking, trackingFromDeliveryCard, modelName } = vm.runInNewCo
   source.slice(0, end) + 'return { normalizeTracking, trackingFromDeliveryCard, modelName };})();',
   { localStorage: { getItem: () => null }, navigator: { languages: ['zh-CN'] } });
 const trackingFromField = textContent => trackingFromDeliveryCard({
-  querySelector: selector => selector === '.pt-delivery-card-trackingId' ? { textContent } : null,
+  querySelectorAll: selector => selector === '.pt-delivery-card-trackingId' ? [{ textContent }] : [],
 });
 
 assert.equal(trackingFromField('Tracking ID: TBA334859946912SEE'), 'TBA334859946912');

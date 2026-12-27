@@ -8,14 +8,14 @@
 
 同一批订单用一个入口读取即可。
 
-- [Amazon 物流助手 1.2.14](https://raw.githubusercontent.com/eldridgechen/amazonTrack/main/amazon-tracking-assistant.user.js) 在已有结果勾选包裹，点「按地址分流 · JSON」，填写该浏览器固定的来源别名。
-- [MOD 对账助手 1.3.5](https://raw.githubusercontent.com/eldridgechen/amazonTrack/main/mod-reconcile.user.js) 在 Amazon 端点「导出此来源」。原有含地址的 mod-amazon-2 文件也可直接使用。
+- [Amazon 物流助手 1.2.15](https://raw.githubusercontent.com/eldridgechen/amazonTrack/main/amazon-tracking-assistant.user.js) 在已有结果勾选包裹，点「按地址分流 · JSON」，填写该浏览器固定的来源别名。
+- [MOD 对账助手 1.3.6](https://raw.githubusercontent.com/eldridgechen/amazonTrack/main/mod-reconcile.user.js) 在 Amazon 端点「导出此来源」。原有含地址的 mod-amazon-2 文件也可直接使用。
 
 在 AmazonTrack Desktop 0.3.4 b15 的「包裹工作台」点「按地址分流」，选择 JSON 文件，用当前 Deal 的完整仓库地址核对。相同门牌、不同单元分别处理。缺地址、多平台共址、订单关联或单号有冲突会留待复核。Amazon 是购买渠道，收货平台按包裹判断。
 
 核对会员标识、商品和已报单号后，手动将候选单号粘贴到 [Buying Group](https://buyinggroup.com/faqs) 的 Tracking Management → Tracking Import。助手不会执行 Commit、报单或付款。JSON 包含收货地址、订单与商品，请私下保管，不要上传。常规 CSV、TSV 和诊断不含地址。工作台维护在独立的私有仓库。
 
-## MOD 对账助手 1.3.5
+## MOD 对账助手 1.3.6
 
 同一页面、来源和范围内优先复用两分钟内的成功结果。需要复查时可勾选「本次重新读取」，或在 Amazon 页面选择「重新读取当前页」。中止、验证或分页失败时不以半份记录覆盖原快照。切换浏览器环境时请核实来源别名。
 
@@ -32,6 +32,14 @@
 ## Amazon 订单整理助手
 
 [安装或更新 Amazon 物流号与包裹商品金额助手](https://raw.githubusercontent.com/eldridgechen/amazonTrack/main/amazon-tracking-assistant.user.js)
+
+### 1.2.15 只核对最新一批物流
+
+Amazon 美国站英文订单列表左下角点「核对最新物流」（Check latest tracking），或从右下角「MOD 对账 1.3.6」点同名按钮。刷新后按页面入口的版本核实是否更新。两份脚本只用一份核对，缓存各自独立。在线脚本如仍为旧版，请使用本机测试文件，按原名更新并保留存储。
+
+- 先确认下单日、订单数和物流页数符合预期。范围限当前页最近下单日中可识别的配送组，没有翻页或其他订单详情请求。取消时不读取。遇到验证、跳转、限流、断网或页面变化就停止，不自动重试。
+- 只从唯一的物流卡字段取号并核对订单链接。同号合并显示，缺号、多卡、跨批次和关联不清分开提示。页面内容一致时可在两分钟内复用，重新检查本机标记。物流详情页没有明确单号时不重新请求当前页。
+- 只读结果不写账本、不生成报单清单。地址预核仍用「预核最新订单」。本地同号需要复核，未命中也要在[工作台核对 Buying Group 历史记录](docs/05-MOD对账助手.md#只核对最新物流)，不能据此认定平台未报。
 
 ### 1.2.14 分段单号与旧版报单标记
 
