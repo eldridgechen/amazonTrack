@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Amazon 物流号与包裹商品金额助手
 // @namespace    https://github.com/eldridgechen/amazonTrack
-// @version      1.2.12
+// @version      1.2.13
 // @description  从 Amazon 物流详情页精确读取运单号，提供本地复核、导出及 Buying Group 地址分流。
 // @match        https://www.amazon.com/your-orders/*
 // @match        https://www.amazon.com/gp/css/order-history*
@@ -19,7 +19,7 @@
   const BUTTON_ID = 'amazon-tracking-assistant-button';
   const PANEL_ID = 'amazon-tracking-assistant-panel';
   const STORAGE_KEY = 'amazon-tracking-assistant-submissions-v1';
-  const SCRIPT_VERSION = '1.2.12';
+  const SCRIPT_VERSION = '1.2.13';
   const ORDER_RE = /\b\d{3}-\d{7}-\d{7}\b/g;
 
   const text = value => String(value || '').replace(/\s+/g, ' ').trim();
@@ -44,6 +44,8 @@
       groupingHelp: 'Items are grouped by model, ignoring recognized colors and storage sizes. Expand to review original names and quantities. Unknown models keep their original names.',
       routing: 'Route by address · JSON', routingAlias: 'Export {count} selected packages with shipping addresses and order details for local routing. Keep this file private. Enter the same browser alias used for imports.',
       routingInvalid: 'Use 1–32 letters, digits, periods, underscores or hyphens.', routingEmpty: 'Select a package first.',
+      marksError: 'Local submission records could not be verified. Check browser storage before continuing.',
+      excluded: 'Skipped {count} tracking numbers marked submitted locally.',
       filter: 'Filter tracking, order or item', copyNumbers: 'Copy tracking numbers', copyTable: 'Copy TSV', csv: 'Export CSV', diagnostic: 'Copy diagnostics',
       tracking: 'Tracking number', orders: 'Linked orders', items: 'Associated items', amount: 'Package item total (USD)', orderState: 'Order association', submission: 'Submission status',
       confirmed: 'Confirmed', review: 'Needs review', unknown: 'Unidentified', notFound: 'Not found',
@@ -69,6 +71,7 @@
       groupingHelp: '物品按型号合并，忽略已识别的颜色和容量；展开可复核原始名称及数量。无法识别型号时保留原名。',
       routing: '按地址分流 · JSON', routingAlias: '将选中的 {count} 个包裹交给本机工作台核对 Buying Group 等平台。文件含收货地址和订单明细，请私下保管。输入与导入时相同的浏览器来源别名。',
       routingInvalid: '别名限 1–32 位文字、数字、点、下划线或短横线。', routingEmpty: '请先勾选包裹。',
+      marksError: '无法核实本地报单记录，请先检查浏览器存储。', excluded: '已排除 {count} 个本地标为已报单的单号。',
       filter: '筛选物流号、订单号或物品', copyNumbers: '复制单号', copyTable: '复制 TSV', csv: '导出 CSV', diagnostic: '复制诊断报告',
       tracking: '物流号', orders: '关联订单', items: '关联物品', amount: '运单商品总额（USD）', orderState: '订单关联', submission: '报单状态',
       confirmed: '已确认', review: '待复核', unknown: '待识别', notFound: '未找到',
@@ -94,6 +97,7 @@
       groupingHelp: '物品按型號合併，忽略已識別的顏色和容量；展開可複核原始名稱及數量。無法識別型號時保留原名。',
       routing: '按地址分流 · JSON', routingAlias: '將選取的 {count} 個包裹交給本機工作台核對 Buying Group 等平台。檔案含收貨地址和訂單明細，請妥善保管。輸入與匯入時相同的瀏覽器來源別名。',
       routingInvalid: '別名限 1–32 位文字、數字、點、底線或短橫線。', routingEmpty: '請先勾選包裹。',
+      marksError: '無法核實本機報單記錄，請先檢查瀏覽器儲存空間。', excluded: '已排除 {count} 個本機標為已報單的單號。',
       filter: '篩選物流號、訂單號或物品', copyNumbers: '複製單號', copyTable: '複製 TSV', csv: '匯出 CSV', diagnostic: '複製診斷報告',
       tracking: '物流號', orders: '關聯訂單', items: '關聯物品', amount: '運單商品總額（USD）', orderState: '訂單關聯', submission: '報單狀態',
       confirmed: '已確認', review: '待複核', unknown: '待識別', notFound: '未找到',
@@ -128,7 +132,6 @@
   }
   function money(amount) { return new Intl.NumberFormat(locale(), { style: 'currency', currency: 'USD' }).format(amount); }
   function stateLabel(value) { return t(({ '已确认': 'confirmed', '待复核': 'review', '待识别': 'unknown', pending: 'pending', submitted: 'submitted' })[value] || 'unknown'); }
-  function submissionCode(value) { return value === 'submitted' || value === '已报单（本地）' ? 'submitted' : 'pending'; }
 
   // Amazon 有时会把界面附加的 SEE 一并放进 TBA 单号；只移除严格的末尾后缀。
   function normalizeTracking(value) {
@@ -484,7 +487,8 @@
     )) return true;
     const challenge = /^(?:amazon(?:\.com)?\s*[:–-]?\s*)?(?:sign[ -]?in|robot check|captcha|security check|verify (?:your identity|you are human)|authentication required|too many requests|service unavailable|access denied|rate limit exceeded|登录|登入|请完成验证|請完成驗證)(?=\s|$|[.:!：])/i;
     for (const heading of doc.querySelectorAll('title,h1,h2,h3,h4')) {
-      if (challenge.test(text(heading.textContent))) return true;
+      const label = text(heading.textContent);
+      if (challenge.test(label) || /^check the box to continue[.!]?$/i.test(label)) return true;
     }
     const human = /(?:sorry,?\s*)?we (?:just )?need to make sure you['’]re not a robot|enter the characters you see (?:below|in this image)|automated access to amazon data|click the button below to continue shopping|too many requests|rate limit exceeded|please verify (?:that )?you are (?:a )?human|请输入图中显示的字符|請輸入圖中顯示的字元/i;
     for (const p of doc.querySelectorAll('p,body > div,body > span,body')) {
@@ -593,7 +597,8 @@
       .replace(/\bUNIT ([A-Z])[- ](\d+)\b/g, 'UNIT $1$2');
     return /^\d+[A-Z]? [A-Z0-9 '-]+ [A-Z][A-Z '-]* [A-Z]{2} \d{5}$/.test(s) &&
       s.length <= 180 &&
-      !/\d{5} .*\d{5}$/.test(s.slice(s.indexOf(' ')))
+      // A reference like M12345 is one token, not a second postal code.
+      !/ \d{5,}(?:-\d{4})? .*\d{5}$/.test(s)
       ? s
       : '';
   }
@@ -702,7 +707,14 @@
     const guard = amazonGuard();
     guard();
     if (!/^[\p{L}\p{N}_.-]{1,32}$/u.test(source)) throw new AmazonPageError();
-    const scope = await amazonScope([], source, rows);
+    // Amazon can reorder delivery boxes. Only identical item sets share
+    // an occurrence counter, just as in the desktop's pending-row matcher.
+    const groupKey = group => JSON.stringify(group.items.map(
+      i => JSON.stringify([i.asin, i.name, i.quantity]),
+    ).sort());
+    const scope = await amazonScope([], source, rows.map(row => ({
+      ...row, groups: row.groups.map(g => JSON.stringify([groupKey(g), g.destination])).sort(),
+    })));
     const cached = previewCache.get(document);
     const age = cached && Date.now() - cached.at;
     guard();
@@ -717,11 +729,15 @@
         destination = shippingAddress(detail);
       }
       guard();
-      row.groups.forEach((group, i) => {
+      const occurrences = new Map();
+      for (const group of row.groups) {
+        const key = groupKey(group);
+        const copy = (occurrences.get(key) || 0) + 1;
+        occurrences.set(key, copy);
         const address = group.destination === '' ? destination : group.destination;
-        pending.push({ source, order: row.order, copy: i + 1, status: '待核物流', items: group.items,
+        pending.push({ source, order: row.order, copy, status: '待核物流', items: group.items,
           destination: (destination === null || (destination && address !== destination)) ? '' : address || '' });
-      });
+      }
     }
     guard();
     if (JSON.stringify(recentOrders()) !== JSON.stringify(rows)) throw new AmazonReadStop();
@@ -802,12 +818,42 @@
       itemConflict: old.itemConflict || !agrees };
   }
 
+  // Amazon origin only. A local mark is a reason for review, never a receipt.
   function loadSubmissionState() {
-    try { const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}'); return saved && typeof saved === 'object' && !Array.isArray(saved) ? saved : {}; } catch (_) { return {}; }
+    try {
+      const records = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? '{}');
+      if (!records || typeof records !== 'object' || Array.isArray(records)) return null;
+      const submitted = new Set();
+      for (const [key, entry] of Object.entries(records)) {
+        const status = entry?.status;
+        if (status === 'submitted' || status === '已报单（本地）') submitted.add(normalizeTracking(key));
+        else if (status !== 'pending' && status !== '待报单') return null;
+      }
+      return { records, submitted };
+    } catch (_) { return null; }
   }
 
-  function saveSubmissionState(value) {
-    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(value)); } catch (_) { /* Storage unavailable. */ }
+  function submissionCode(marks, tracking) {
+    if (!marks) return 'unknown';
+    return marks.submitted.has(normalizeTracking(tracking)) ? 'submitted' : 'pending';
+  }
+
+  function toggleSubmission(tracking, shown) {
+    const marks = loadSubmissionState();
+    if (!marks) return window.alert(t('marksError'));
+    // A second tab may have changed this row while the panel was open.
+    if (submissionCode(marks, tracking) !== shown) return;
+    const status = shown === 'submitted' ? 'pending' : 'submitted';
+    const keys = Object.keys(marks.records).filter(key => normalizeTracking(key) === tracking);
+    const updatedAt = new Date().toISOString();
+    for (const key of keys.length ? keys : [tracking]) {
+      marks.records[key] = { ...marks.records[key], status, updatedAt };
+    }
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(marks.records));
+      if (submissionCode(loadSubmissionState(), tracking) === status) return;
+    } catch (_) { /* Do not show an unverified change. */ }
+    window.alert(t('marksError'));
   }
 
   function csvCell(value) {
@@ -855,9 +901,14 @@
     if (!rows.length) return window.alert(t('routingEmpty'));
     const input = window.prompt(t('routingAlias', { count: rows.length }));
     if (input == null) return;
+    const marks = loadSubmissionState();
+    if (!marks) return window.alert(t('marksError'));
     let payload;
-    try { payload = routingExport(rows, input.trim()); }
-    catch (error) { return window.alert(error.message); }
+    try {
+      payload = routingExport(rows.map(row => ({
+        ...row, submissionState: submissionCode(marks, row.tracking)
+      })), input.trim());
+    } catch (error) { return window.alert(error.message); }
     downloadRouteFile(payload, 'Amazon-Routing-');
   }
   function downloadRouteFile(payload, prefix) {
@@ -873,7 +924,8 @@
     if (extractionState === 'extracting') return;
     const rows = recentOrders();
     if (!rows || amazonRestricted(document)) return window.alert(t('previewError'));
-    const source = window.prompt(t('previewAsk', { date: rows[0].date, count: rows.length }))?.trim();
+    const source = window.prompt('Amazon ' + SCRIPT_VERSION + '\n' +
+      t('previewAsk', { date: rows[0].date, count: rows.length }))?.trim();
     if (source == null) return;
     if (!/^[\p{L}\p{N}_.-]{1,32}$/u.test(source)) return window.alert(t('routingInvalid'));
     const before = extractionState;
@@ -975,14 +1027,20 @@
     let panel = document.getElementById(PANEL_ID);
     if (!panel) { panel = document.createElement('div'); panel.id = PANEL_ID; document.body.append(panel); }
     Object.assign(panel.style, { position: 'fixed', top: '60px', right: '18px', width: 'min(1160px,94vw)', maxHeight: '82vh', overflow: 'auto', zIndex: 999999, background: '#fff', color: '#111', padding: '14px', border: '1px solid #aaa', borderRadius: '8px', font: '13px Arial,sans-serif' });
-    const saved = loadSubmissionState(), selected = new Set(rows.map(row => row.tracking));
+    const selected = new Set(rows.map(row => row.tracking));
     const make = (tag, value) => { const e = document.createElement(tag); if (value !== undefined) e.textContent = value; return e; };
     let query = '';
     const render = () => {
       if (!panel.isConnected) { refreshPanel = null; return; }
       const search = text(query).toUpperCase();
       const visible = rows.filter(row => !search || `${row.tracking} ${row.orders.join(' ')} ${itemsSummary(row.items)} ${(row.items || []).map(i => i.name).join(' ')}`.toUpperCase().includes(search));
-      const selectedRows = () => visible.filter(row => selected.has(row.tracking)).map(row => ({ ...row, submissionState: submissionCode(saved[row.tracking]?.status) }));
+      const saved = loadSubmissionState();
+      const selectedRows = () => visible.filter(row => selected.has(row.tracking));
+      const withMarks = fn => {
+        const marks = loadSubmissionState();
+        if (!marks) return window.alert(t('marksError'));
+        return fn(selectedRows().map(row => ({ ...row, submissionState: submissionCode(marks, row.tracking) })));
+      };
       const focusedFilter = !!document.activeElement && panel.querySelector('[data-role="filter"]') === document.activeElement;
       const caret = focusedFilter ? document.activeElement.selectionStart : null;
       panel.replaceChildren(); panel.lang = locale();
@@ -1025,9 +1083,18 @@
         render();
       };
       filter.oncompositionend = () => filter.oninput();
-      const copyNumbers = make('button', t('copyNumbers')); copyNumbers.onclick = () => copy(selectedRows().map(row => row.tracking).join('\n'));
-      const copyTable = make('button', t('copyTable')); copyTable.onclick = () => copy(tsvContent(selectedRows()));
-      const exportCsv = make('button', t('csv')); exportCsv.onclick = () => downloadCsv(selectedRows());
+      const feedback = make('small', saved ? '' : t('marksError'));
+      feedback.setAttribute('role', 'status');
+      const copyNumbers = make('button', t('copyNumbers'));
+      copyNumbers.onclick = () => withMarks(list => {
+        const ids = list.filter(row => row.submissionState === 'pending').map(row => row.tracking);
+        const count = list.length - ids.length;
+        feedback.textContent = count ? t('excluded', { count }) : '';
+        if (!ids.length) return window.alert(feedback.textContent || t('routingEmpty'));
+        return copy(ids.join('\n'));
+      });
+      const copyTable = make('button', t('copyTable')); copyTable.onclick = () => withMarks(list => copy(tsvContent(list)));
+      const exportCsv = make('button', t('csv')); exportCsv.onclick = () => withMarks(downloadCsv);
       const routing = make('button', t('routing'));
       routing.onclick = event => {
         if (event.isTrusted) downloadRouting(selectedRows());
@@ -1041,7 +1108,7 @@
         `${t('diagMissing')}: ${summary.missingTrackingField}`, `${t('diagErrors')}: ${summary.errors.length}`, t('diagPolicy'),
         'Item structure (no names, URLs, order IDs or tracking numbers):', JSON.stringify(summary.diagnostics)
       ].join('\n'));
-      controls.append(filter, copyNumbers, copyTable, exportCsv, routing, diagnostic); panel.append(controls);
+      controls.append(filter, copyNumbers, copyTable, exportCsv, routing, diagnostic); panel.append(controls, feedback);
       const table = make('table'); Object.assign(table.style, { width: '100%', minWidth: '980px', borderCollapse: 'collapse', textAlign: 'left' });
       const head = make('thead'), headRow = make('tr'), all = make('input'); all.type = 'checkbox'; all.setAttribute('aria-label', t('selectAll'));
       all.checked = visible.length > 0 && visible.every(row => selected.has(row.tracking));
@@ -1064,9 +1131,10 @@
         if (row.itemConflict) itemsCell.append(make('p', t('partial')));
         tr.append(choice, make('td', row.tracking), make('td', row.orders.join(', ') || t('notFound')), itemsCell, make('td', row.state === '已确认' ? money(row.amount) : t('unknown')));
         const confidence = make('td', stateLabel(row.orderConfidence)); if (row.orderConfidence === '待复核') confidence.style.color = '#8a4b00'; tr.append(confidence);
-        const status = submissionCode(saved[row.tracking]?.status), statusCell = make('td'); statusCell.append(make('span', stateLabel(status)), make('br'));
+        const status = submissionCode(saved, row.tracking), statusCell = make('td'); statusCell.append(make('span', stateLabel(status)), make('br'));
         const mark = make('button', t(status === 'submitted' ? 'markPending' : 'markSubmitted'));
-        mark.onclick = () => { saved[row.tracking] = { status: status === 'submitted' ? 'pending' : 'submitted', updatedAt: new Date().toISOString() }; saveSubmissionState(saved); render(); };
+        mark.disabled = !saved;
+        mark.onclick = () => { toggleSubmission(row.tracking, status); render(); };
         statusCell.append(mark); tr.append(statusCell); body.append(tr);
       }
       table.append(body); panel.append(table);
@@ -1114,6 +1182,9 @@
     updateButton();
   }
   window.addEventListener('languagechange', () => { if (languagePreference === 'system') { updateButton(); if (refreshPanel) refreshPanel(); } });
+  window.addEventListener('storage', event => {
+    if (refreshPanel && (event.key === STORAGE_KEY || event.key === null)) refreshPanel();
+  });
   window.addEventListener('pagehide', () => {
     stopAmazon(false);
     amazonReads.delete(document);

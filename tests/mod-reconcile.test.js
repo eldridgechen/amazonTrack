@@ -161,6 +161,7 @@ test('隔离浏览器导出 → 主浏览器多文件导入 → 重复导入 →
     };
     vm.runInNewContext(src, {
       location: { hostname: host },
+      localStorage: { getItem: () => null },
       document,
       Blob,
       URL: {

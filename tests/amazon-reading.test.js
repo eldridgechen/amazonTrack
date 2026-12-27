@@ -78,8 +78,25 @@ function fixture(mod, body, url = history, language = 'zh-CN') {
     return { status, ok: status === 200, url: result.url || raw, text: async () => html(result.body || '') };
   };
   vm.runInNewContext(source, context);
+  browser.shadow = () => root;
   return browser;
 }
+
+test('MOD 旧版同时在场时保留旧入口，新版不重叠，重复注入新版只挂载一次', () => {
+  const page = fixture(true, '<div id="mod-local-reconciliation"></div>');
+  const legacy = page.document.getElementById('mod-local-reconciliation');
+  const primary = page.shadow().querySelector('#open');
+  const source = fs.readFileSync(require.resolve('../mod-reconcile.user.js'), 'utf8');
+  const version = source.match(/@version\s+(\S+)/)[1];
+  assert.ok(parseInt(primary.style.bottom, 10) >= 132);
+  assert.ok(primary.textContent.includes(version));
+  vm.runInNewContext(source, page.context);
+  assert.equal(page.document.querySelectorAll('[data-mod-reconcile-version]').length, 1);
+  assert.equal(page.document.querySelectorAll('#mod-local-reconciliation').length, 1);
+  assert.equal(page.document.getElementById('mod-local-reconciliation'), legacy);
+  assert.deepEqual(page.log, []);
+  assert.deepEqual(page.writes, []);
+});
 
 for (const mod of [false, true]) {
   const prefix = mod ? 'MOD' : 'Amazon';
@@ -114,6 +131,130 @@ for (const mod of [false, true]) {
     return page;
   }
 
+  const stateKey = 'amazon-tracking-assistant-submissions-v1';
+  async function reportFixture() {
+    const page = setupPrecheck(cards(2));
+    const address = page.response;
+    page.response = (path, url) => {
+      const n = Number(path.split('/').pop());
+      return { body: path.includes('order-details') ? price + address(path, url).body : delivery(n, details(n)) };
+    };
+    page.find = title => [...page.shadow().querySelectorAll('button')].find(b => b.textContent === title);
+    page.export = () => page.find(mod ? '导出此来源' : '按地址分流 · JSON').onclick({ isTrusted: true });
+    page.marks = {};
+    page.context.localStorage = {
+      getItem: k => k === stateKey ? JSON.stringify(page.marks) : null,
+      setItem: (k, value) => { assert.equal(k, stateKey); page.marks = JSON.parse(value); },
+    };
+    page.copies = [];
+    page.context.navigator.clipboard = { writeText: v => page.copies.push(v) };
+    await page.read();
+    return page;
+  }
+
+  test(prefix + ' 导出时重新核对同一浏览器的报单标记，识别旧版中文和 SEE 后缀', async () => {
+    const page = await reportFixture();
+    const before = structuredClone(page.values);
+    const requests = page.log.length;
+    const reviews = async () => {
+      await page.export();
+      return page.downloads.at(-1).packs.map(p => p.review);
+    };
+    assert.deepEqual(await reviews(), [false, false]);
+    page.marks[number(1)] = { status: 'submitted' };
+    assert.deepEqual(await reviews(), [true, false]);
+    page.marks[number(2) + 'SEE'] = { status: '已报单（本地）' };
+    assert.deepEqual(await reviews(), [true, true]);
+    page.marks[number(1)] = { status: 'pending' };
+    assert.deepEqual(await reviews(), [false, true]);
+    assert.deepEqual(page.values, before);
+    assert.equal(page.log.length, requests);
+    assert.doesNotMatch(JSON.stringify(page.downloads), /submitted|已报单|SEE|updatedAt/);
+  });
+
+  test(prefix + ' 本地报单记录不可用时中止导出，不覆盖原记录', async () => {
+    const page = await reportFixture();
+    for (const read of [() => '{', () => '[]', () => JSON.stringify({ [number(2)]: { status: 'unknown' } }),
+      () => { throw Error('denied'); }]) {
+      page.context.localStorage.getItem = read;
+      await page.export();
+      assert.equal(page.downloads.length, 0);
+      assert.match(mod ? page.panel() : page.notes.at(-1), /本地报单/);
+    }
+    assert.deepEqual(page.marks, {});
+  });
+
+  if (mod) {
+    test('MOD 同号出现在已同步报单或收货中时，分流导出待复核且不带平台明细', async () => {
+      const page = await reportFixture();
+      const db = page.values['mod-offline-v1'];
+      db.orders = [{ tracking: number(1).toLowerCase(), status: 'SUBMITTED', receipt: 'private-order' }];
+      db.lines = [{ raw: number(2) + ', ' + number(3), tracking: '', void: false, name: 'private-receipt' }];
+      const unchanged = structuredClone(db);
+      await page.export();
+      assert.deepEqual(page.downloads[0].packs.map(p => p.review), [true, true]);
+      assert.doesNotMatch(JSON.stringify(page.downloads), /private-order|private-receipt|SUBMITTED/);
+      assert.deepEqual(db, unchanged);
+      db.orders = [];
+      db.lines[0].void = true;
+      await page.export();
+      assert.deepEqual(page.downloads[1].packs.map(p => p.review), [false, false]);
+    });
+  } else {
+    test('Amazon 旧按钮不能撤销其他页刚写入的标记，重复旧键可由用户手动恢复待报', async () => {
+      const page = await reportFixture();
+      const old = page.find('标为已报单（本地）');
+      page.marks[number(1)] = { status: 'submitted', updatedAt: 'another page' };
+      page.marks[number(1).toLowerCase() + 'see'] = { status: '已报单（本地）' };
+      const previous = structuredClone(page.marks);
+      old.onclick();
+      assert.deepEqual(page.marks, previous);
+      page.find('标为待报单').onclick();
+      assert.deepEqual(Object.values(page.marks).map(m => m.status), ['pending', 'pending']);
+      page.marks[number(1)] = { status: 'submitted' };
+      page.listeners.get('storage')({ key: stateKey });
+      assert.ok(page.find('标为待报单'));
+    });
+
+    test('Amazon 复制单号排除已标记项，空清单不写剪贴板，TSV 仍可复核', async () => {
+      const page = await reportFixture();
+      page.marks[number(1)] = { status: '已报单（本地）' };
+      await page.find('复制单号').onclick();
+      assert.deepEqual(page.copies, [number(2)]);
+      page.marks[number(2)] = { status: 'submitted' };
+      await page.find('复制单号').onclick();
+      assert.equal(page.copies.length, 1);
+      await page.find('复制 TSV').onclick();
+      assert.match(page.copies[1], /已报单（本地）/);
+      assert.ok(page.copies[1].includes(number(1)) && page.copies[1].includes(number(2)));
+      page.marks = {};
+      page.context.localStorage.getItem = () => 'invalid';
+      await page.find('复制单号').onclick();
+      assert.equal(page.copies.length, 2);
+    });
+
+    test('Amazon 标记前合并其他页记录，存储异常时不显示保存成功', async () => {
+      const page = await reportFixture();
+      const other = { status: 'submitted', updatedAt: 'earlier' };
+      page.marks[number(2)] = other;
+      page.find('标为已报单（本地）').onclick();
+      assert.deepEqual(page.marks[number(2)], other);
+      assert.equal(page.marks[number(1)].status, 'submitted');
+      page.context.localStorage.setItem = () => { throw Error('full'); };
+      page.find('标为待报单').onclick();
+      assert.equal(page.marks[number(1)].status, 'submitted');
+      assert.match(page.notes.at(-1), /本地报单/);
+      assert.equal(page.find('标为已报单（本地）'), undefined);
+    });
+
+    test('Amazon 输入来源别名期间若另一页标为已报，仍在最终导出拦截', async () => {
+      const page = await reportFixture();
+      page.context.window.prompt = () => { page.marks[number(2)] = { status: 'submitted' }; return 'A'; };
+      await page.export();
+      assert.deepEqual(page.downloads[0].packs.map(p => p.review), [false, true]);
+    });
+  }
+
   test(prefix + ' 最新下单日按订单预核四单七组，覆盖轮播、缓存、隐私与不写账本', async () => {
     const page = setupPrecheck(latestCard(1, [[4, 3]]) + latestCard(2, [[4], [4], [4]]) +
       latestCard(3, [[2], [4, 4, 4]]) + latestCard(4, [[4]]) + latestCard(5, [[8]], 'December 25, 2026'));
@@ -126,7 +267,7 @@ for (const mod of [false, true]) {
     assert.equal(data.format, 'mod-amazon-2');
     assert.deepEqual(data.pending.map(p => p.items.reduce((n, v) => n + v.quantity, 0)), [7, 4, 4, 4, 2, 12, 4]);
     assert.ok(data.pending.every(r => r.destination === '777 NE EXAMPLE WAY M0099 SAMPLE OR 97002' && r.status === '待核物流'));
-    assert.deepEqual(data.pending.map(r => r.copy), [1, 1, 2, 3, 1, 2, 1]);
+    assert.deepEqual(data.pending.map(r => r.copy), [1, 1, 2, 3, 1, 1, 1]);
     assert.doesNotMatch(JSON.stringify(data), /Private|tracking|https|ref_=|97002-0001/);
     await page.preview();
     assert.equal(page.log.length, 4);
@@ -135,6 +276,63 @@ for (const mod of [false, true]) {
     page.advance(121000);
     await page.preview();
     assert.equal(page.log.length, 8);
+  });
+
+  test(prefix + ' 预核配送组换序时序号随商品，保留真正的同款多组', async () => {
+    const card = keys => {
+      let pos = 0;
+      return latestCard(1, keys.map(() => [4]))
+        .replaceAll('B000000001', () => 'B00000000' + keys[pos++]);
+    };
+    const page = setupPrecheck(card([3, 1, 2]));
+    await page.preview();
+    const first = page.downloads[0];
+    const header = page.document.querySelector('.order-header');
+    const group = page.document.querySelector('.delivery-box');
+    header.parentElement.append(group);
+    await page.preview();
+    const second = page.downloads[1];
+    assert.equal(new Set([...first.pending, ...second.pending]
+      .map(r => r.order + '/' + r.items[0].asin + '/' + r.copy)).size, 3);
+    assert.equal(page.log.length, 1, '仅换序应复用同页地址');
+    assert.equal(second.pending.reduce((n, r) => n + r.items[0].quantity, 0), 12);
+    assert.deepEqual(page.writes, []);
+    const repeats = setupPrecheck(card([1, 3, 1]));
+    await repeats.preview();
+    const twins = repeats.downloads[0].pending.filter(r => r.items[0].asin === 'B000000001');
+    assert.deepEqual(twins.map(r => r.copy), [1, 2]);
+    assert.equal(repeats.downloads[0].pending.length, 3);
+    // Check independent exports too. A cache hit alone can hide unstable copy IDs.
+    const fresh = setupPrecheck(card([1, 2, 3]));
+    await fresh.preview();
+    const signature = data => data.pending.map(r => [r.items[0].asin, r.copy]).sort();
+    assert.deepEqual(signature(first), signature(fresh.downloads[0]));
+    const badge = page.document.querySelector('.product-image__qty');
+    badge.textContent = '2';
+    await page.preview();
+    assert.equal(page.downloads[2].pending.reduce((n, r) => n + r.items[0].quantity, 0), 10);
+    assert.equal(page.log.length, 2, '数量变化后应重新核实');
+  });
+
+  test(prefix + ' 预核保留含五至八位数字的会员标识，两个邮编仍然拒绝', async () => {
+    for (const mark of ['M12345', 'BG-12345678', 'Suite X54321', '19701', '97002-0012']) {
+      const page = setupPrecheck(latestCard(1, [[4]]));
+      const detail = page.response;
+      page.response = (...args) => ({ body: detail(...args).body.replace('M0099', mark) });
+      await page.preview();
+      const expected = /^\d/.test(mark) ? '' : '777 NE EXAMPLE WAY ' + mark.replace('Suite', 'UNIT') + ' SAMPLE OR 97002';
+      assert.equal(page.downloads[0].pending[0].destination, expected);
+    }
+  });
+
+  test(prefix + ' 预核遇到 Amazon 勾选人机验证时停止，不再读下一笔', async () => {
+    const page = setupPrecheck(latestCard(1, [[4]]) + latestCard(2, [[4]]));
+    page.response = () => ({ body: '<h4>Check the box to continue.</h4>' +
+      '<label><input type="checkbox">I am human</label><button disabled>Continue shopping</button>' });
+    await page.preview();
+    assert.equal(page.log.length, 1);
+    assert.equal(page.downloads.length, 0);
+    assert.deepEqual(page.writes, []);
   });
 
   test(prefix + ' 预核拒绝错号与非详情链接，取消、验证或切换账户后不得导出', async () => {

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MOD 对账助手 · Amazon 多账号
 // @namespace    https://github.com/eldridgechen/amazonTrack/mod
-// @version      1.3.3
+// @version      1.3.4
 // @description  采集 Amazon 包裹，核对 MaxOutDeals 收货，支持本机按地址分流至 Buying Group
 // @match        https://www.amazon.com/your-orders/*
 // @match        https://www.amazon.com/gp/css/order-history*
@@ -368,7 +368,8 @@
     )) return true;
     const challenge = /^(?:amazon(?:\.com)?\s*[:–-]?\s*)?(?:sign[ -]?in|robot check|captcha|security check|verify (?:your identity|you are human)|authentication required|too many requests|service unavailable|access denied|rate limit exceeded|登录|登入|请完成验证|請完成驗證)(?=\s|$|[.:!：])/i;
     for (const heading of doc.querySelectorAll('title,h1,h2,h3,h4')) {
-      if (challenge.test(text(heading.textContent))) return true;
+      const label = text(heading.textContent);
+      if (challenge.test(label) || /^check the box to continue[.!]?$/i.test(label)) return true;
     }
     const human = /(?:sorry,?\s*)?we (?:just )?need to make sure you['’]re not a robot|enter the characters you see (?:below|in this image)|automated access to amazon data|click the button below to continue shopping|too many requests|rate limit exceeded|please verify (?:that )?you are (?:a )?human|请输入图中显示的字符|請輸入圖中顯示的字元/i;
     for (const p of doc.querySelectorAll('p,body > div,body > span,body')) {
@@ -526,7 +527,8 @@
       .replace(/\bUNIT ([A-Z])[- ](\d+)\b/g, 'UNIT $1$2');
     return /^\d+[A-Z]? [A-Z0-9 '-]+ [A-Z][A-Z '-]* [A-Z]{2} \d{5}$/.test(s) &&
       s.length <= 180 &&
-      !/\d{5} .*\d{5}$/.test(s.slice(s.indexOf(' ')))
+      // A reference like M12345 is one token, not a second postal code.
+      !/ \d{5,}(?:-\d{4})? .*\d{5}$/.test(s)
       ? s
       : '';
   }
@@ -635,7 +637,14 @@
     const guard = amazonGuard();
     guard();
     if (!/^[\p{L}\p{N}_.-]{1,32}$/u.test(source)) throw new AmazonPageError();
-    const scope = await amazonScope([], source, rows);
+    // Amazon can reorder delivery boxes. Only identical item sets share
+    // an occurrence counter, just as in the desktop's pending-row matcher.
+    const groupKey = group => JSON.stringify(group.items.map(
+      i => JSON.stringify([i.asin, i.name, i.quantity]),
+    ).sort());
+    const scope = await amazonScope([], source, rows.map(row => ({
+      ...row, groups: row.groups.map(g => JSON.stringify([groupKey(g), g.destination])).sort(),
+    })));
     const cached = previewCache.get(document);
     const age = cached && Date.now() - cached.at;
     guard();
@@ -650,11 +659,15 @@
         destination = shippingAddress(detail);
       }
       guard();
-      row.groups.forEach((group, i) => {
+      const occurrences = new Map();
+      for (const group of row.groups) {
+        const key = groupKey(group);
+        const copy = (occurrences.get(key) || 0) + 1;
+        occurrences.set(key, copy);
         const address = group.destination === '' ? destination : group.destination;
-        pending.push({ source, order: row.order, copy: i + 1, status: '待核物流', items: group.items,
+        pending.push({ source, order: row.order, copy, status: '待核物流', items: group.items,
           destination: (destination === null || (destination && address !== destination)) ? '' : address || '' });
-      });
+      }
     }
     guard();
     if (JSON.stringify(recentOrders()) !== JSON.stringify(rows)) throw new AmazonReadStop();
@@ -1669,11 +1682,30 @@
   }
 
   // Browser UI and userscript storage
+  const VERSION = '1.3.4';
+  const legacyId = 'mod-local-reconciliation';
+  if (document.querySelector('[data-mod-reconcile-version="' + VERSION + '"]')) return;
   const amazon = location.hostname === 'www.amazon.com';
+  const STORAGE_KEY = 'amazon-tracking-assistant-submissions-v1';
+  // Amazon origin only. A local mark is a reason for review, never a receipt.
+  function loadSubmissionState() {
+    try {
+      const records = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? '{}');
+      if (!records || typeof records !== 'object' || Array.isArray(records)) return null;
+      const submitted = new Set();
+      for (const [key, entry] of Object.entries(records)) {
+        const status = entry?.status;
+        if (status === 'submitted' || status === '已报单（本地）') submitted.add(normalizeTracking(key));
+        else if (status !== 'pending' && status !== '待报单') return null;
+      }
+      return { records, submitted };
+    } catch (_) { return null; }
+  }
   const KEY = 'mod-offline-v1';
   const load = () => GM_getValue(KEY, { packs: [], lines: [], orders: [], mapping: {} });
   const host = document.createElement('div');
-  host.id = 'mod-local-reconciliation';
+  host.setAttribute('data-mod-reconcile-version', VERSION);
+  host.id = document.getElementById(legacyId) ? legacyId + '-current' : legacyId;
   const root = host.attachShadow({ mode: 'closed' });
   document.body.append(host);
   function el(parent, tag, value, cls) {
@@ -1706,11 +1738,27 @@
   );
   const open = el(root, 'button', 'MOD 对账', 'primary');
   open.id = 'open';
+  open.title = 'MOD 对账助手 ' + VERSION;
+  // An old copy can be installed under another userscript entry. Never
+  // detach that panel or touch its storage. Keep the current entry reachable.
+  function separateLegacyPanel() {
+    if (![...document.querySelectorAll('#' + legacyId)].some(node => node !== host)) return false;
+    host.id = legacyId + '-current';
+    open.style.bottom = '142px';
+    open.textContent = 'MOD 对账 ' + VERSION;
+    return true;
+  }
+  if (!separateLegacyPanel() && typeof MutationObserver !== 'undefined') {
+    const observer = new MutationObserver(() => {
+      if (separateLegacyPanel()) observer.disconnect();
+    });
+    observer.observe(document.body, { childList: true });
+  }
   const panel = el(root, 'section');
   panel.hidden = true;
   const header = el(panel, 'header');
   el(header, 'strong', amazon ? 'Amazon · 包裹采集' : 'MaxOutDeals · 收货对账');
-  el(header, 'small', '本地数据 · v1.3.3');
+  el(header, 'small', '本地数据 · v' + VERSION);
   el(header, 'button', '关闭').onclick = () => {
     if (modRead) stopModRead('已关闭面板，中止读取');
     if (amazon && busy) stopAmazon();
@@ -1839,15 +1887,36 @@
     action('采集当前页', () => collectAmazon(false), true);
     action('重新读取当前页', () => collectAmazon(true));
     action('导出此来源', () => {
-      const source = alias.value.trim(),
-        packs = load().packs.filter((p) => p.source === source);
-      const pending = (load().pending || []).filter((r) => r.source === source);
+      const source = alias.value.trim(), db = load();
+      const marks = loadSubmissionState();
+      if (!marks) fail('无法核实本地报单记录，请先检查浏览器存储。');
+      // Compare only tracking numbers already in this script's snapshot.
+      // A match blocks a candidate without exporting any MOD receipt fields.
+      const held = marks.submitted;
+      for (const order of db.orders || []) held.add(normalizeTracking(order.tracking));
+      for (const line of db.lines || []) {
+        if (line.void === true) continue;
+        if (line.tracking) held.add(normalizeTracking(line.tracking));
+        for (const part of text(line.raw).split(/[\s,;]+/)) {
+          const id = normalizeTracking(part);
+          if (validTrack(id)) held.add(id);
+        }
+      }
+      let blocked = 0;
+      const packs = db.packs.filter(p => p.source === source).map(p => {
+        if (!held.has(normalizeTracking(p.tracking))) return p;
+        blocked++;
+        return { ...p, review: true };
+      });
+      const pending = (db.pending || []).filter((r) => r.source === source);
       if ((!packs.length && !pending.length) || source !== GM_getValue('mod-source', ''))
         fail('请先采集该来源');
       download('Amazon-' + source + '-' + Date.now(), { format: 'mod-amazon-2', source, packs, pending });
       const addressed = packs.filter(p => p.destination).length;
       say('已生成 ' + packs.length + ' 个包裹，无物流原始记录 ' + pendingCount(pending) +
-        '。其中 ' + addressed + ' 个有收货地址。请在本机工作台打开「按地址分流」核对。');
+        '。其中 ' + addressed + ' 个有收货地址。' +
+        (blocked ? blocked + ' 个与本地报单标记或 MOD 记录同号，已列为待复核。' : '') +
+        '请在本机工作台打开「按地址分流」核对。');
     });
     if (/\/(?:order-history|your-orders)(?:\/?$|\/orders(?:\/|$))/i.test(location.pathname)) action('预核最新订单', async () => {
       const source = alias.value.trim();
