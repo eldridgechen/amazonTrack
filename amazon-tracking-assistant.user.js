@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Amazon 物流号与包裹商品金额助手
 // @namespace    https://github.com/eldridgechen/amazonTrack
-// @version      1.2.15
+// @version      1.2.16
 // @description  从 Amazon 物流详情页精确读取运单号，提供本地复核、导出及 Buying Group 地址分流。
 // @match        https://www.amazon.com/your-orders/*
 // @match        https://www.amazon.com/gp/css/order-history*
@@ -19,7 +19,7 @@
   const BUTTON_ID = 'amazon-tracking-assistant-button';
   const PANEL_ID = 'amazon-tracking-assistant-panel';
   const STORAGE_KEY = 'amazon-tracking-assistant-submissions-v1';
-  const SCRIPT_VERSION = '1.2.15';
+  const SCRIPT_VERSION = '1.2.16';
   const ORDER_RE = /\b\d{3}-\d{7}-\d{7}\b/g;
 
   const text = value => String(value || '').replace(/\s+/g, ' ').trim();
@@ -35,7 +35,11 @@
         stopped: 'Stopped. Check sign-in, verification, rate limits or page changes. No automatic retry.',
         multiple: 'Multiple tracking fields, review', missing: 'No tracking number shown', invalid: 'Review tracking format', mismatch: 'Review order link',
         held: 'Local match, blocked', unknown: 'Local marks unavailable, hold submission', pending: 'Check platform history', merged: 'Same number grouped',
-        notice: 'Read only · Order suffix / delivery group. Check Buying Group history in the workbench. Local marks do not confirm receipt.', cached: ' · Cached results',
+        order: 'Order', logistics: 'Tracking', unconfirmed: 'Check status', placed: 'Placed', preparing: 'Preparing to ship', unshipped: 'Not yet shipped', shipped: 'Shipped',
+        eta: 'Estimated delivery', unscheduled: 'Date pending', late: 'Delayed', transit: 'In transit', out: 'Out for delivery', delivered: 'Delivered per Amazon',
+        group: ' group(s)', units: ' unit(s)', unknownUnits: 'Quantity unconfirmed', waiting: 'Number unverified',
+        numbered: 'Number issued', unchecked: 'Transit not verified', receipt: 'Warehouse receipt · Unconfirmed', check: 'Duplicate check',
+        notice: 'Order suffix / group · Verify receipt with the warehouse. Check Buying Group history in the workbench.', cached: ' · Cached results',
       },
       precheck: 'Preview latest orders', previewError: 'No eligible orders or incomplete details. Check the latest order date and sign-in on Your Orders.',
       previewAsk: 'Preview {count} orders placed on {date} on this page. Read at most one detail per order missing an address. Private JSON for local routing only. Enter the browser alias.',
@@ -70,7 +74,11 @@
         stopped: '已停止。请检查登录、人机验证、访问限制或订单页面变化。未自动重试。',
         multiple: '多条物流字段，待复核', missing: '未显示物流号', invalid: '物流号格式待复核', mismatch: '关联待复核',
         held: '本地同号，已拦截', unknown: '本地记录不可用，暂停报单', pending: '待核对平台历史', merged: '同号合并',
-        notice: '只读核对 · 订单尾号 / 配送组。请在工作台核对 Buying Group 历史。本地标记不代表平台回执。', cached: ' · 复用本页结果',
+        order: '订单', logistics: '物流', unconfirmed: '进度待核', placed: '已下单', preparing: '准备发货', unshipped: '待发货', shipped: '已发货',
+        eta: '预计送达', unscheduled: '日期待定', late: '延误', transit: '运输中', out: '派送中', delivered: 'Amazon 显示送达',
+        group: ' 组', units: ' 件', unknownUnits: '件数待核', waiting: '待核单号',
+        numbered: '已出号', unchecked: '运输进度待核', receipt: '平台收货 · 待确认', check: '查重',
+        notice: '订单尾号 / 配送组 · 平台收货以仓库回执为准。请在工作台核对 Buying Group 历史。', cached: ' · 复用本页结果',
       },
       precheck: '预核最新订单', previewError: '未找到可核对的订单或资料不完整。请检查当前订单页、登录状态及最新下单日。',
       previewAsk: '预核本页 {date} 的 {count} 笔在途或待发货订单。缺地址时每单最多读取一次详情。文件含收货地址，仅用于本机分流，请私下保管。输入浏览器来源别名。',
@@ -104,7 +112,11 @@
         stopped: '已停止。請檢查登入、人機驗證、存取限制或訂單頁面變化。未自動重試。',
         multiple: '多個物流欄位，待複核', missing: '未顯示物流號', invalid: '物流號格式待複核', mismatch: '關聯待複核',
         held: '本機同號，已攔截', unknown: '本機記錄不可用，暫停報單', pending: '待核對平台歷史', merged: '同號合併',
-        notice: '唯讀核對 · 訂單尾號 / 配送組。請在工作台核對 Buying Group 歷史。本機標記不代表平台回執。', cached: ' · 重用本頁結果',
+        order: '訂單', logistics: '物流', unconfirmed: '進度待核', placed: '已下單', preparing: '準備出貨', unshipped: '待出貨', shipped: '已出貨',
+        eta: '預計送達', unscheduled: '日期待定', late: '延誤', transit: '運送中', out: '派送中', delivered: 'Amazon 顯示送達',
+        group: ' 組', units: ' 件', unknownUnits: '件數待核', waiting: '待核單號',
+        numbered: '已出單號', unchecked: '運送進度待核', receipt: '平台收貨 · 待確認', check: '查重',
+        notice: '訂單尾號 / 配送組 · 平台收貨以倉庫回執為準。請在工作台核對 Buying Group 歷史。', cached: ' · 重用本頁結果',
       },
       precheck: '預核最新訂單', previewError: '未找到可核對的訂單或資料不完整。請檢查目前訂單頁、登入狀態與最新下單日。',
       previewAsk: '預核本頁 {date} 的 {count} 筆運送中或待出貨訂單。缺地址時每筆最多讀一次詳情。檔案含收貨地址，僅供本機分流，請妥善保管。輸入瀏覽器來源別名。',
@@ -222,8 +234,16 @@
         const fallbackOrder = ids.length === 1 ? ids[0] : '';
         const url = sameOrigin(link.href);
         if (!url) continue;
-        if (!seen.has(url)) seen.set(url, { url, fallbackOrder });
-        else if (seen.get(url).fallbackOrder !== fallbackOrder) seen.get(url).fallbackOrder = '';
+        const box = link.closest('.delivery-box');
+        const states = box?.querySelectorAll('.yohtmlc-shipment-status-primaryText');
+        const progress = fallbackOrder && recentTracker(url, fallbackOrder) && states?.length === 1 ?
+          groupProgress(text(states[0].innerText)) : null;
+        const previous = seen.get(url);
+        if (!previous) seen.set(url, { url, fallbackOrder, progress });
+        else {
+          if (previous.fallbackOrder !== fallbackOrder) previous.fallbackOrder = '';
+          if (!previous.fallbackOrder || JSON.stringify(previous.progress) !== JSON.stringify(progress)) previous.progress = null;
+        }
       }
     }
     // All loaded links are processed serially by runExtraction. Do not truncate the list.
@@ -698,6 +718,48 @@
   const recentTracker = (url, order) =>
     sameOrderUrl(absoluteUrl(url), order, /^\/(?:gp\/)?progress-tracker\/package\/?$/);
 
+  // Only the Amazon delivery group's own status can establish movement.
+  // A tracking number, an arrival estimate and warehouse receipt are independent.
+  function groupProgress(status) {
+    if (/^Delivered\b/i.test(status)) return { order: 'shipped', move: 'delivered' };
+    if (/^Out for delivery\b/i.test(status)) return { order: 'shipped', move: 'out' };
+    if (/^(?:In transit|On the way)\b/i.test(status)) return { order: 'shipped', move: 'transit' };
+    if (/^Shipped\b/i.test(status)) return { order: 'shipped' };
+    if (/^(?:Delayed|Running late)\b/i.test(status)) return { order: 'placed', move: 'late' };
+    if (/^Not yet shipped\b/i.test(status)) return { order: 'unshipped' };
+    if (/^Preparing for shipment\b/i.test(status)) return { order: 'preparing' };
+    if (/^Delivery date pending\b/i.test(status)) return { order: 'placed', date: 'unscheduled' };
+    if (/^Arriv(?:ing|es)\b/i.test(status)) {
+      const value = status.replace(/^Arriv(?:ing|es)\s*/i, '');
+      const day = /^(?:today|tomorrow|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday|(?:January|February|March|April|May|June|July|August|September|October|November|December) (?:[1-9]|[12]\d|3[01]))$/i;
+      const parts = value.split(/\s+[-–—]\s+/);
+      const estimate = parts.length <= 2 && parts.every(p => day.test(p)) ? value : '';
+      return { order: 'placed', date: 'eta', estimate };
+    }
+    return { order: /^Ordered\b/i.test(status) ? 'placed' : 'unconfirmed' };
+  }
+
+  function estimateText(value, labels) {
+    if (!value || labels.order === 'Order') return value;
+    const days = ['today', 'tomorrow', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'];
+    const months = 'january february march april may june july august september october november december'.split(' ');
+    return value.toLowerCase().split(/\s+[-–—]\s+/).map(part => {
+      const index = days.indexOf(part);
+      if (index >= 0) return ['今天', '明天', '周一', '周二', '周三', '周四', '周五', '周六', '周日'][index];
+      const [month, day] = part.split(' ');
+      return (months.indexOf(month) + 1) + '月' + day + '日';
+    }).join(' – ');
+  }
+
+  function progressText(progress, labels, issue) {
+    const order = [labels.order, labels[progress.order]];
+    if (progress.date) order.push([labels[progress.date], estimateText(progress.estimate, labels)].filter(Boolean).join(' '));
+    const logistics = [labels.logistics, issue ? labels[issue] : labels.numbered];
+    if (progress.move) logistics.push(labels[progress.move]);
+    else if (!issue) logistics.push(labels.unchecked);
+    return order.join(' · ') + '  |  ' + logistics.join(' · ');
+  }
+
   function recentOrders(forTracking = false) {
     const orders = new Map();
     let latest = 0;
@@ -727,10 +789,6 @@
           if (!link || seen.has(link) || orderIds(link).some(id => id !== order)) return null;
           seen.add(link);
         }
-        if (forTracking) {
-          groups.push({ trackingUrl: link });
-          continue;
-        }
         const fields = '.item-box, .yo-enhanced-item-carousel__card';
         const rows = [...box.querySelectorAll(fields)].filter(row => !row.querySelector(fields));
         const items = rows.map(row => {
@@ -743,6 +801,14 @@
           return { name: name.length <= 1024 ? name : '', asin: asinFromElement(a),
             quantity: Number.isSafeInteger(n) && n > 0 ? n : null, price: null };
         });
+        if (forTracking) {
+          // Counts describe the order card, never the carrier's contents or the warehouse receipt.
+          const total = items.length && items.every(i => i.asin && i.name && i.quantity) &&
+            items.reduce((sum, item) => sum + item.quantity, 0);
+          groups.push({ trackingUrl: link, progress: groupProgress(status),
+            units: Number.isSafeInteger(total) && total > 0 ? total : null });
+          continue;
+        }
         if (!items.length || items.some(i => !i.asin || !i.name)) return null;
         groups.push({ items, destination: shippingAddress(box, null) });
       }
@@ -784,11 +850,19 @@
       if (JSON.stringify(recentOrders(true)) !== expected) throw new AmazonReadStop();
     };
     const jobs = rows.flatMap(row => row.groups.map((group, i) => ({
-      order: row.order, url: group.trackingUrl, label: '…' + row.order.slice(-7) + ' / ' + (i + 1),
+      order: row.order, url: group.trackingUrl, progress: group.progress, units: group.units,
+      label: '…' + row.order.slice(-7) + ' / ' + (i + 1),
     })));
     const links = jobs.filter(job => job.url);
-    if (!links.length || links.some(job => !recentTracker(job.url, job.order))) return labels.noLinks;
-    const scope = await amazonScope([], 'latest-tracking', rows);
+    if (links.some(job => !recentTracker(job.url, job.order))) return labels.noLinks;
+    const units = n => Number.isSafeInteger(n) && n > 0 ? n + labels.units : labels.unknownUnits;
+    const line = (job, issue) => job.label + ' · ' + units(job.units) + ' · ' + progressText(job.progress, labels, issue);
+    if (!links.length) return [labels.noLinks, labels.receipt, ...jobs.map(job => line(job, 'noLink'))].join('\n');
+    // Reordering unchanged groups must not cost another round of tracker reads.
+    // Cache by the canonical order of links, never keep raw URLs as cache keys.
+    const sorted = jobs.map((job, index) => ({ index, key: JSON.stringify([job.order, job.url, job.progress]) }))
+      .sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+    const scope = await amazonScope([], 'latest-tracking', [rows[0].date, sorted.map(entry => entry.key)]);
     guard();
     const cached = trackingChecks.get(document);
     const age = cached && Date.now() - cached.at;
@@ -796,7 +870,8 @@
     const info = rows[0].date + ' · ' + rows.length + labels.orders + links.length + labels.pages;
     let results;
     if (reuse) {
-      results = cached.results;
+      results = [];
+      sorted.forEach(({ index }, i) => { results[index] = cached.results[i]; });
     } else {
       if (!window.confirm(info + '\n' + labels.ask)) return '';
       trackingChecks.delete(document);
@@ -808,22 +883,31 @@
         results.push(checkedDelivery(doc, job.order, batch));
       }
       guard();
-      if (scope) trackingChecks.set(document, { scope, at: Date.now(), results });
+      if (scope) trackingChecks.set(document, {
+        scope, at: Date.now(), results: sorted.map(({ index }) => results[index]),
+      });
     }
 
     // Re-read local holds even when the page results are reused.
     const held = localHolds();
     const numbers = new Map(), lines = [];
     results.forEach(({ tracking, issue }, i) => {
-      if (issue) { lines.push(jobs[i].label + ' · ' + labels[issue]); return; }
+      if (issue) { lines.push(line(jobs[i], issue)); return; }
       if (!numbers.has(tracking)) numbers.set(tracking, []);
-      numbers.get(tracking).push(jobs[i].label);
+      numbers.get(tracking).push(line(jobs[i]));
     });
     const packages = [...numbers].map(([number, groups]) => {
       const state = !held ? labels.unknown : held.has(number) ? labels.held : labels.pending;
-      return number + ' · ' + state + '\n' + groups.join(', ') + (groups.length > 1 ? ' · ' + labels.merged : '');
+      return number + ' · ' + labels.check + ' · ' + state + (groups.length > 1 ? ' · ' + labels.merged : '') +
+        '\n' + groups.join('\n');
     });
-    return [info + (reuse ? labels.cached : ''), labels.notice, ...packages, ...lines].join('\n');
+    const tally = (name, group) => {
+      const count = group.every(job => job.units) && group.reduce((sum, job) => sum + job.units, 0);
+      return name + ' ' + group.length + labels.group + (group.length ? ' · ' + units(count) : '');
+    };
+    const totals = tally(labels.numbered, jobs.filter((_, i) => !results[i].issue)) + '  |  ' +
+      tally(labels.waiting, jobs.filter((_, i) => results[i].issue));
+    return [info + (reuse ? labels.cached : ''), totals, labels.receipt, labels.notice, ...packages, ...lines].join('\n');
   }
 
   async function previewOrders(rows, source) {
@@ -937,6 +1021,7 @@
     return { ...old, items, orders: unique([...old.orders, ...row.orders]),
       orderConfidence: old.orderConfidence === '待复核' || row.orderConfidence === '待复核' ? '待复核' : '已确认',
       state: agrees ? old.state : '待识别', amount: agrees ? old.amount : null,
+      progress: JSON.stringify(old.progress) === JSON.stringify(row.progress) ? old.progress : null,
       destination: compatibleDestination([old.destination, row.destination]),
       itemConflict: old.itemConflict || !agrees };
   }
@@ -965,6 +1050,7 @@
   }
 
   function toggleSubmission(tracking, shown) {
+    dismissLatest?.();
     const marks = loadSubmissionState();
     if (!marks) return window.alert(t('marksError'));
     // A second tab may have changed this row while the panel was open.
@@ -1046,8 +1132,75 @@
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
+  // The result belongs to this tab and these visible order cards only.
+  let dismissLatest = null, checkVisibleBatch = null;
+  function watchBatch(clear) {
+    const title = amazonAccount(), path = location.pathname;
+    const fields = '.order-card .order-header, .order-card .yohtmlc-shipment-status-primaryText, ' +
+      '.order-card .product-image__qty, .order-card .delivery-box';
+    const nodes = [...document.querySelectorAll(fields)];
+    const snapshot = () => JSON.stringify(nodes.map(n => {
+      if (n.matches('.order-header')) return orderIds(n.innerText);
+      if (n.matches('.delivery-box')) return null;
+      if (n.matches('.product-image__qty')) return Number(n.innerText);
+      return groupProgress(text(n.innerText));
+    }));
+    const before = snapshot();
+    const observer = new MutationObserver(() => checkVisibleBatch?.());
+    dismissLatest = () => {
+      observer.disconnect?.();
+      dismissLatest = checkVisibleBatch = null;
+      clear();
+    };
+    checkVisibleBatch = () => {
+      const current = document.querySelectorAll(fields);
+      const switched = path !== location.pathname || title !== amazonAccount();
+      if (switched) trackingChecks.delete(document);
+      if (switched || current.length !== nodes.length || nodes.some((n, i) => n !== current[i]) || before !== snapshot())
+        dismissLatest();
+    };
+    const account = document.querySelector('#nav-link-accountList-nav-line-1,#nav-link-accountList .nav-line-1');
+    for (const node of [account, ...document.querySelectorAll('.order-card')].filter(Boolean)) {
+      observer.observe(node, { childList: true, characterData: true, subtree: true });
+      if (node.parentElement) observer.observe(node.parentElement, { childList: true });
+    }
+  }
+
+  function showTrackingResult(status) {
+    if (amazonRestricted(document)) return window.alert(status);
+    const host = document.createElement('div');
+    host.id = 'amazon-tracking-assistant-latest-view';
+    const root = host.attachShadow({ mode: 'closed' });
+    const panel = document.createElement('section');
+    panel.setAttribute('role', 'dialog');
+    panel.setAttribute('aria-label', t('checkTracking'));
+    Object.assign(panel.style, { position: 'fixed', left: '18px', bottom: '132px', zIndex: 1000000,
+      width: 'min(710px,calc(100vw - 36px))', maxHeight: 'calc(100vh - 154px)', boxSizing: 'border-box',
+      border: '1px solid #c4d3df', borderRadius: '12px', background: '#fff', color: '#172f43',
+      padding: '14px', boxShadow: '0 5px 24px #173d5726', font: '14px/1.6 system-ui,sans-serif', overflow: 'auto' });
+    const title = document.createElement('strong'), close = document.createElement('button');
+    title.textContent = t('checkTracking') + ' · ' + SCRIPT_VERSION;
+    close.type = 'button';
+    close.textContent = t('close');
+    Object.assign(close.style, { float: 'right', cursor: 'pointer', color: '#125b95', background: 'white',
+      border: '1px solid #c4d3df', padding: '4px 10px', borderRadius: '6px' });
+    close.onclick = () => dismissLatest?.();
+    panel.onkeydown = e => { if (e.key === 'Escape') close.click(); };
+    const lines = document.createElement('div');
+    lines.setAttribute('role', 'status');
+    Object.assign(lines.style, { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', userSelect: 'text',
+      marginTop: '10px', fontVariantNumeric: 'tabular-nums' });
+    lines.textContent = status;
+    panel.append(close, title, lines);
+    root.append(panel);
+    document.body.append(host);
+    watchBatch(() => { lines.textContent = ''; host.remove(); });
+    close.focus?.({ preventScroll: true });
+  }
+
   async function checkTracking(event) {
     if (!event?.isTrusted || extractionState === 'extracting') return;
+    dismissLatest?.();
     const labels = MESSAGES[locale()].trackingLabels;
     const before = extractionState;
     amazonStopped = false;
@@ -1055,7 +1208,7 @@
     updateButton();
     try {
       const status = await checkLatestTracking(labels, () => loadSubmissionState()?.submitted);
-      if (status) window.alert(status);
+      if (status) showTrackingResult(status);
     } catch {
       window.alert(labels.stopped);
     } finally {
@@ -1087,6 +1240,7 @@
   }
   async function runExtraction(force = false) {
     if (extractionState === 'extracting') return;
+    dismissLatest?.();
     amazonStopped = false;
     extractionState = 'extracting';
     updateButton();
@@ -1136,6 +1290,7 @@
           }
           byTracking.set(tracking, mergePackageRow(byTracking.get(tracking), {
             tracking, orders: orderResult.ids, orderConfidence: orderResult.confidence,
+            progress: orderResult.confidence === '已确认' && orderResult.ids.includes(link.fallbackOrder) ? link.progress : null,
             destination: packageAddress(doc, orderResult.ids, orderCache), ...value
           }));
         } catch (error) {
@@ -1218,6 +1373,8 @@
         stop.setAttribute('role', 'alert');
         panel.append(stop);
       }
+      const labels = MESSAGES[locale()].trackingLabels;
+      panel.append(make('small', labels.receipt));
       const warning = make('p', t('warning')); warning.style.color = '#8a4b00'; panel.append(warning, make('p', t('groupingHelp')), make('p', t('amountHelp')));
       const controls = make('div'); Object.assign(controls.style, { display: 'flex', gap: '8px', flexWrap: 'wrap', marginBottom: '8px' });
       const filter = make('input'); filter.dataset.role = 'filter'; filter.placeholder = t('filter'); filter.setAttribute('aria-label', t('filter')); filter.value = query;
@@ -1273,7 +1430,11 @@
           itemsCell.append(details);
         }
         if (row.itemConflict) itemsCell.append(make('p', t('partial')));
-        tr.append(choice, make('td', row.tracking), make('td', row.orders.join(', ') || t('notFound')), itemsCell, make('td', row.state === '已确认' ? money(row.amount) : t('unknown')));
+        const orderCell = make('td', row.orders.join(', ') || t('notFound'));
+        const progress = make('small', progressText(row.progress || { order: 'unconfirmed' }, labels));
+        progress.style.display = 'block';
+        orderCell.append(progress);
+        tr.append(choice, make('td', row.tracking), orderCell, itemsCell, make('td', row.state === '已确认' ? money(row.amount) : t('unknown')));
         const confidence = make('td', stateLabel(row.orderConfidence)); if (row.orderConfidence === '待复核') confidence.style.color = '#8a4b00'; tr.append(confidence);
         const status = submissionCode(saved, row.tracking), statusCell = make('td'); statusCell.append(make('span', stateLabel(status)), make('br'));
         const mark = make('button', t(status === 'submitted' ? 'markPending' : 'markSubmitted'));
@@ -1330,9 +1491,14 @@
   }
   window.addEventListener('languagechange', () => { if (languagePreference === 'system') { updateButton(); if (refreshPanel) refreshPanel(); } });
   window.addEventListener('storage', event => {
-    if (refreshPanel && (event.key === STORAGE_KEY || event.key === null)) refreshPanel();
+    if (event.key === STORAGE_KEY || event.key === null) {
+      dismissLatest?.();
+      if (refreshPanel) refreshPanel();
+    }
   });
+  for (const event of ['focus', 'popstate', 'hashchange']) window.addEventListener(event, () => checkVisibleBatch?.());
   window.addEventListener('pagehide', () => {
+    dismissLatest?.();
     stopAmazon(false);
     amazonReads.delete(document);
     previewCache.delete(document);

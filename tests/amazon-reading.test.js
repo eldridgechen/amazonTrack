@@ -308,9 +308,49 @@ for (const mod of [false, true]) {
     const button = [...page.shadow().querySelectorAll('button')].find(b => b.textContent === '核对最新物流');
     assert.ok(button, 'missing scoped entry');
     page.check = () => button.onclick({ isTrusted: true });
-    page.result = () => mod ? page.panel() : page.notes.at(-1);
+    page.result = () => mod ? page.panel() :
+      page.document.getElementById('amazon-tracking-assistant-latest-view') ?
+        page.shadow().querySelector('[role=status]').textContent : page.notes.at(-1) || '';
     return page;
   }
+
+  test(prefix + ' 只读结果可选取，关闭、离页、本地标记或账号变化时清除，无额外请求', async () => {
+    const page = checkSetup(latestCard(1, [[1]]));
+    page.response = () => ({ body: delivery(1, details(1)) });
+    await page.check();
+    assert.ok(page.result().includes(number(1)));
+    assert.deepEqual(page.notes, []);
+    if (!mod) {
+      const target = page.document.getElementById('amazon-tracking-assistant-latest-view');
+      assert.ok(target);
+      assert.equal(target.shadowRoot, null);
+      assert.equal(target.textContent.includes(number(1)), false);
+      assert.equal(page.shadow().querySelectorAll('button').length, 1);
+    }
+    const close = [...page.shadow().querySelectorAll('button')].find(b => b.textContent === '关闭');
+    close.onclick();
+    assert.ok(!page.result().includes(number(1)));
+    await page.check();
+    assert.ok(page.result().includes(number(1)));
+    page.listeners.get('storage')({ key: stateKey });
+    assert.ok(!page.result().includes(number(1)));
+    await page.check();
+    assert.ok(page.result().includes(number(1)));
+    page.document.querySelector('#nav-link-accountList-nav-line-1').textContent = 'Hello, Other';
+    page.listeners.get('focus')();
+    assert.ok(!page.result().includes(number(1)));
+    assert.equal(page.log.length, 1);
+    await page.check();
+    assert.equal(page.log.length, 2);
+    page.document.querySelector('.yohtmlc-shipment-status-primaryText').textContent = 'Delivered';
+    page.listeners.get('focus')();
+    assert.ok(!page.result().includes(number(1)));
+    await page.check();
+    assert.match(page.result(), /Amazon 显示送达/);
+    page.listeners.get('pagehide')();
+    assert.ok(!page.result().includes(number(1)));
+    assert.deepEqual(page.writes, []);
+  });
 
   test(prefix + ' 只读核对四单七组，合包不算重复报单，重看时复查本地标记，不读其他订单或明细', async () => {
     const body = latestCard(1, [[4, 3]]) + latestCard(2, [[4], [4], [4]]) +
@@ -348,6 +388,116 @@ for (const mod of [false, true]) {
     assert.deepEqual(page.downloads, []);
     assert.deepEqual(page.writes, []);
   });
+
+  test(prefix + ' 四单七组只有一组出号时，预计送达、运输进度、报单和平台收货分开核对', async () => {
+    const page = checkSetup(latestCard(1, [[4, 3]]) + latestCard(2, [[4], [4], [4]]) +
+      latestCard(3, [[4, 4, 4], [2]]) + latestCard(4, [[4]]));
+    const mail = '9400000000000000000001';
+    page.response = () => ({ body: page.log.length === 2
+      ? delivery(1, details(2)).replace(number(1) + 'SEE', mail) : '<p>Not shipped</p>' });
+    await page.check();
+    const out = page.result();
+    assert.match(out, /平台收货 · 待确认/);
+    assert.equal(out.split('订单 · 已下单').length - 1, 7);
+    assert.equal(out.split('未显示物流号').length - 1, 6);
+    assert.equal(out.split('物流 · 已出号').length - 1, 1);
+    assert.match(out, /…0000002 \/ 1.*已下单.*已出号.*运输进度待核/);
+    assert.match(out, /预计送达 周三/);
+    assert.match(out, /已出号 1 组 · 4 件.*待核单号 6 组 · 33 件/);
+    assert.match(out, /…0000002 \/ 1 · 4 件 · 订单/);
+    assert.ok(out.includes(mail));
+    assert.doesNotMatch(out, /平台已收|已入库|已签收|已发货|运输中|少收|未报单|已送达/);
+    assert.deepEqual(page.writes, []);
+    assert.deepEqual(page.downloads, []);
+    assert.equal(page.log.length, 7);
+  });
+
+  test(prefix + ' 配送组数量不确定时保留待核，不用已出号的件数补齐，也不影响查号', async () => {
+    for (const badge of ['?', '0', '4.5', '99999999999999999', '1</span><span class="product-image__qty">2']) {
+      const page = checkSetup(latestCard(1, [[4], [3]]).replace('qty">4', 'qty">' + badge));
+      page.response = () => ({ body: page.log.length === 2 ? delivery(1, details(1)) : '<p>Preparing</p>' });
+      await page.check();
+      assert.match(page.result(), /已出号 1 组 · 3 件.*待核单号 1 组 · 件数待核/);
+      assert.match(page.result(), /…0000001 \/ 1 · 件数待核/);
+      assert.ok(page.result().includes(number(1)));
+      assert.equal(page.log.length, 2);
+      assert.deepEqual(page.writes, []);
+    }
+  });
+
+  test(prefix + ' 已送达与平台收货独立，订单卡状态变化不污染同单其他组', async () => {
+    const statuses = ['Not yet shipped', 'Preparing for shipment', 'Shipped', 'In transit',
+      'Out for delivery', 'Delivered yesterday', 'Delayed', 'Arrives January 2 - January 7'];
+    const page = checkSetup(latestCard(1, statuses.map(() => [1])));
+    const cards = [...page.document.querySelectorAll('.yohtmlc-shipment-status-primaryText')];
+    cards.forEach((card, i) => { card.textContent = statuses[i]; });
+    page.response = (p, url) => {
+      const i = Number(url.searchParams.get('pkg'));
+      return { body: i < 2 ? '<p>Delivered</p>' : delivery(i + 1, details(1)) };
+    };
+    await page.check();
+    const out = page.result();
+    for (const [i, expected] of ['待发货', '准备发货', '已发货', '运输中', '派送中', 'Amazon 显示送达', '延误', '预计送达'].entries())
+      assert.ok(out.split('\n').some(line => line.includes('…0000001 / ' + (i + 1) + ' ·') && line.includes(expected)), expected);
+    assert.match(out, /平台收货 · 待确认/);
+    assert.doesNotMatch(out, /平台已收|已入库|已签收|少收/);
+    assert.match(out, /1月2日 – 1月7日/);
+    cards[2].textContent = 'Delivered Thursday';
+    cards[7].textContent = 'Arriving Private recipient 12345678';
+    await page.check();
+    assert.match(page.result(), /…0000001 \/ 3 .*Amazon 显示送达/);
+    assert.doesNotMatch(page.result(), /Private|12345678/);
+    assert.deepEqual(page.writes, []);
+  });
+
+  test(prefix + ' 暂无链接也给出订单状态，不用预计时间推断物流或收货', async () => {
+    const page = checkSetup(latestCard(1, [[1]]).replace(/<a href="\/progress-tracker.*?<\/a>/, ''));
+    await page.check();
+    assert.match(page.result(), /订单 · 已下单 · 预计送达 周三.*物流 · 无物流链接/);
+    assert.match(page.result(), /平台收货 · 待确认/);
+    assert.deepEqual(page.log, []);
+  });
+
+  if (!mod) {
+    test('Amazon 常规提取按明确关联显示配送组进度，合包冲突和错单不沿用送达', async () => {
+      const card = (n, state) => latestCard(n, [[1]]).replace('class="order-card"', 'class="order-card" data-order-id="' +
+        order(n) + '"').replace('Arriving Wednesday', state);
+      const page = fixture(false, card(1, 'Delivered yesterday') + card(2, 'Shipped') +
+        card(3, 'Arriving Thursday') + card(4, 'Delivered Wednesday') + card(5, 'Delivered Friday'));
+      page.response = (p, url) => {
+        if (p.includes('order-details')) return { body: price };
+        const n = Number(url.searchParams.get('orderId').slice(-1));
+        if (n === 2 || n === 3) return { body: delivery(2, details(2) + details(3)) };
+        return { body: delivery(n, n === 4 ? details(6) : n === 5 ? '' : details(n)) };
+      };
+      await page.read();
+      const rows = [...page.document.querySelectorAll('tbody tr')];
+      assert.equal(rows.length, 4);
+      assert.match(page.panel(), /平台收货 · 待确认/);
+      assert.match(rows[0].textContent, /订单 · 已发货.*物流 · 已出号 · Amazon 显示送达/);
+      for (const row of rows.slice(1)) {
+        assert.match(row.textContent, /订单 · 进度待核.*物流 · 已出号 · 运输进度待核/);
+        assert.doesNotMatch(row.textContent, /已发货|显示送达|平台已收/);
+      }
+    });
+
+    test('Amazon 物流状态支持英文和繁体中文，切换不增加请求', async () => {
+      for (const [lang, message] of [['en', /Order · Placed · Estimated delivery Wednesday.*Tracking · Number issued/],
+        ['zh-TW', /訂單 · 已下單.*周三.*物流 · 已出單號/]]) {
+        const page = fixture(false, latestCard(1, [[1]]), history, lang);
+        let out = '';
+        page.context.window.confirm = () => true;
+        page.context.window.alert = text => { out = text; };
+        page.response = () => ({ body: delivery(1, details(1)) });
+        const b = page.document.getElementById('amazon-tracking-assistant-button-latest');
+        await b.onclick({ isTrusted: true });
+        assert.equal(out, '');
+        assert.match(page.shadow().querySelector('[role=status]').textContent, message);
+        await b.onclick({ isTrusted: true });
+        assert.equal(page.log.length, 1);
+      }
+    });
+  }
 
   test(prefix + ' 取消、错误链接或无链接均不发请求，缺乏同单证据不显示单号', async () => {
     const body = latestCard(1, [[4]]);
@@ -468,8 +618,14 @@ for (const mod of [false, true]) {
     assert.equal(page.log.length, 6);
     const card = page.document.querySelector('.order-card');
     card.append(card.querySelector('.delivery-box'));
+    page.listeners.get('focus')();
+    assert.ok(!page.result().includes(number(1)));
     await page.check();
     assert.ok(page.result().indexOf(number(2)) < page.result().indexOf(number(1)));
+    assert.equal(page.log.length, 6);
+    assert.ok(page.result().split(number(2))[1].split(number(1))[0].includes('…0000001 / 1 ·'));
+    assert.ok(page.result().split(number(1))[1].includes('…0000001 / 2 · 2 件'));
+    assert.ok(page.result().split(number(2))[1].split(number(1))[0].includes('…0000001 / 1 · 1 件'));
     assert.deepEqual(page.writes, []);
   });
 
