@@ -17,8 +17,8 @@ function core(code, end, keys) {
   return ctx.api;
 }
 const aa = core(amazon, "  window.addEventListener('languagechange'",
-  'SCRIPT_VERSION,shippingAddress,packageAddress,mergePackageRow,routingExport,csvContent,tsvContent');
-const ma = core(mod, '// Browser UI and userscript storage', 'validatePack,shippingAddress,packageAddress,merge');
+  'SCRIPT_VERSION,normalizeTracking,trackingFromDeliveryCard,shippingAddress,packageAddress,mergePackageRow,routingExport,csvContent,tsvContent');
+const ma = core(mod, '// Browser UI and userscript storage', 'validatePack,normalizeTracking,trackingFromDeliveryCard,shippingAddress,packageAddress,merge');
 const doc = html => parseHTML('<html><body>' + html + '</body></html>').document;
 const block = unit => '<div id="shippingAddress"><ul class="displayAddressUL">' +
   '<li class="displayAddressFullName">Private recipient</li>' +
@@ -90,4 +90,66 @@ test('合包允许街道末尾会员标识不同，仍保留真实单元和原�
     assert.equal(apply(street, street.replace('M1234', 'M7890')), street);
     assert.equal(apply(street, street.replace('M1234', 'UNIT M1234')), '');
   }
+});
+
+test('同一运单仅统一已知分组格式，不能截断或拼入别的单号和说明文字', () => {
+  for (const api of [aa, ma]) {
+    const field = value => api.trackingFromDeliveryCard(doc('<span class="pt-delivery-card-trackingId">Tracking ID: ' + value + '</span>'));
+    for (const [split, id] of [['1z-000000-00-00000001', '1Z0000000000000001'],
+      ['9400-0000-0000-0000-0000-01', '9400000000000000000001'],
+      ['TBA-0000-0000-0001SEE', 'TBA000000000001']]) {
+      assert.equal(api.normalizeTracking(split), id);
+      assert.equal(field(split), id);
+      assert.equal(field(split.replaceAll('-', ' ')), id);
+    }
+    assert.equal(api.normalizeTracking('Local-123456'), 'LOCAL-123456');
+    assert.equal(api.normalizeTracking('1Z999AA10123456784SEE'), '1Z999AA10123456784SEE');
+    assert.equal(field('TBA000000000001 See all updates'), row.tracking);
+    assert.equal(field('TBA000000000001<a>See all updates</a>'), row.tracking);
+    assert.equal(field('94000000000&nbsp;00000000001'), '');
+    assert.equal(field('1Z 000000 00 00000001 See all updates'), '1Z0000000000000001');
+    for (const bad of ['TBA000000000001 TBA000000000002', '1Z000000\t0000000001', '94000000000 00000000001',
+      'TrackingTBA000000000001', 'T-000000001', '100-0000000-0000001', 'B000000001'])
+      assert.equal(field(bad), '');
+  }
+});
+
+test('重复导入相同商品明细时，已标待复核的包裹不会被干净快照覆盖', () => {
+  const [pack] = aa.routingExport([row], 'A').packs;
+  const flagged = { ...pack, review: true };
+  for (const [a, b] of [[pack, flagged], [flagged, pack]])
+    assert.equal(ma.merge([a], [b])[0].review, true);
+  assert.equal(ma.merge([pack], [pack])[0].review, false);
+});
+
+test('明确的本地报单标记在同号补价或逆序导入后仍需复核', () => {
+  const [priced] = aa.routingExport([row], 'A').packs;
+  const partial = { ...priced, review: true, amount: null, items: priced.items.map(i => ({ ...i, price: null })) };
+  const saved = structuredClone(priced);
+  for (const flag of [{ submissionState: 'Submitted (local)' }, { sourceSubmitted: true }, { submitted: true },
+    { submissionState: '已報單（本機）' }, { submissionState: 'unknown' }]) {
+    assert.equal(aa.routingExport([{ ...row, ...flag }], 'A').packs[0].review, true);
+    const flagged = { ...partial, ...flag };
+    for (const [a, b] of [[flagged, priced], [priced, flagged], [priced, { ...priced, ...flag }]]) {
+      const [merged] = ma.merge([a], [b]);
+      assert.equal(merged.review, true);
+      assert.equal(merged.amount, priced.amount);
+    }
+  }
+  assert.deepEqual(structuredClone(priced), saved);
+  assert.equal(ma.merge([priced], [{ ...priced, submissionState: '待報單' }])[0].review, false);
+});
+
+test('同来源的分段旧号与标准号合并时保留复核，旧记录冲突时不静默覆盖', () => {
+  const [clean] = aa.routingExport([row], 'A').packs;
+  const old = { ...clean, tracking: 'tba-0000-0000-0001see', review: true };
+  const before = structuredClone(old);
+  for (const [a, b] of [[clean, old], [old, clean]]) {
+    const result = ma.merge([a], [b]);
+    assert.equal(result.length, 1);
+    assert.equal(result[0].review, true);
+  }
+  assert.equal(ma.merge([old], [{ ...clean, source: 'B' }]).length, 2);
+  assert.throws(() => ma.merge([old, clean], [clean]), /同号|重复/);
+  assert.deepEqual(structuredClone(old), before);
 });

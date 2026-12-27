@@ -172,9 +172,27 @@ for (const mod of [false, true]) {
     assert.doesNotMatch(JSON.stringify(page.downloads), /submitted|已报单|SEE|updatedAt/);
   });
 
+  test(prefix + ' 报单标记接受中英繁界面和分段单号，导出前复检且不重读 Amazon', async () => {
+    const page = await reportFixture();
+    const requests = page.log.length;
+    for (const [status, waiting] of [['已报单（本地）', '待报单'], ['已報單（本機）', '待報單'],
+      ['Submitted (local)', 'Pending submission']]) {
+      page.marks = { 'tba-0000-0000-0001see': { status }, [number(2)]: { status: waiting } };
+      await page.export();
+      assert.deepEqual(page.downloads.at(-1).packs.map(p => p.review), [true, false]);
+      if (!mod) {
+        await page.find('复制单号').onclick();
+        assert.equal(page.copies.at(-1), number(2));
+      }
+    }
+    assert.equal(page.log.length, requests);
+    assert.equal(page.downloads.length, 3);
+  });
+
   test(prefix + ' 本地报单记录不可用时中止导出，不覆盖原记录', async () => {
     const page = await reportFixture();
     for (const read of [() => '{', () => '[]', () => JSON.stringify({ [number(2)]: { status: 'unknown' } }),
+      () => JSON.stringify({ '94000000000 00000000001': { status: 'submitted' } }),
       () => { throw Error('denied'); }]) {
       page.context.localStorage.getItem = read;
       await page.export();
@@ -196,9 +214,12 @@ for (const mod of [false, true]) {
       assert.doesNotMatch(JSON.stringify(page.downloads), /private-order|private-receipt|SUBMITTED/);
       assert.deepEqual(db, unchanged);
       db.orders = [];
+      db.lines[0].raw = 'TBA 0000 0000 0002';
+      await page.export();
+      assert.deepEqual(page.downloads[1].packs.map(p => p.review), [false, true]);
       db.lines[0].void = true;
       await page.export();
-      assert.deepEqual(page.downloads[1].packs.map(p => p.review), [false, false]);
+      assert.deepEqual(page.downloads[2].packs.map(p => p.review), [false, false]);
     });
   } else {
     test('Amazon 旧按钮不能撤销其他页刚写入的标记，重复旧键可由用户手动恢复待报', async () => {
@@ -533,6 +554,7 @@ for (const mod of [false, true]) {
       ...[401, 403, 429, 503].map(status => ({ status })),
       { url: 'https://www.amazon.com/ap/signin?token=PRIVATE' },
       { url: 'https://www.amazon.com/ax/claim/verify/checkpoint/test' },
+      { body: '<h4>Check the box to continue.</h4><label><input type="checkbox">I am human</label>' },
       { body: '<h1>Robot Check</h1>' }, { body: '<form action="/errors/validateCaptcha"><input id="captchacharacters"></form>' },
       { body: '<form name="signIn"><input id="ap_email"></form>' }, { body: '<h1>Too Many Requests</h1>' },
       { body: '<p>Sorry, we just need to make sure you’re not a robot.</p>' },

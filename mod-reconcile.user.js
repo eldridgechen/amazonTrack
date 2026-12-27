@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MOD 对账助手 · Amazon 多账号
 // @namespace    https://github.com/eldridgechen/amazonTrack/mod
-// @version      1.3.4
+// @version      1.3.5
 // @description  采集 Amazon 包裹，核对 MaxOutDeals 收货，支持本机按地址分流至 Buying Group
 // @match        https://www.amazon.com/your-orders/*
 // @match        https://www.amazon.com/gp/css/order-history*
@@ -27,21 +27,33 @@
       .trim();
   const unique = (values) => [...new Set(values.filter(Boolean))];
   const orderIds = (value) => unique(String(value || '').match(ORDER_RE) || []);
+  const pendingStates = new Set([undefined, 'pending', '待报单', '待報單', 'Pending submission']);
+  const submissionHold = row => !!(row.sourceSubmitted || row.submitted || !pendingStates.has(row.submissionState));
+
   function normalizeTracking(value) {
-    return text(value)
-      .toUpperCase()
-      .replace(/^(TBA\d+)SEE$/, '$1');
+    let id = String(value || '').trim().toUpperCase();
+    // Only group known carrier formats. Do not join columns, orders or arbitrary IDs.
+    if (id.length <= 50 && /^[A-Z0-9]+(?:[- \u00a0\u202f\u2010\u2011][A-Z0-9]+)+$/.test(id)) {
+      const compact = id.replace(/[- \u00a0\u202f\u2010\u2011]/g, '');
+      if (/^(?:1Z[A-Z0-9]{16}|TBA\d{12}(?:SEE)?|\d{22})$/.test(compact)) {
+        if (/^\d{8,}[ \u00a0\u202f]\d{8,}$/.test(id)) return '';
+        id = compact;
+      }
+    }
+    return id.replace(/^(TBA\d+)SEE$/, '$1');
   }
 
-  // 这是参考脚本成功使用的字段。不得用页面上其他文本或链接猜测单号。
+  // Only the delivery card is evidence. Never take the first fragment of a split number.
   function trackingFromDeliveryCard(doc) {
     const field = doc.querySelector('.pt-delivery-card-trackingId');
     if (!field) return '';
-
-    const raw = text(field.textContent);
-    const labelled = raw.match(/(?:tracking\s*(?:id|number|#)?|运单号|追踪号)\s*[:#-]\s*([^\s]+)/i);
-    // 未带标签时仅采用该专用字段的完整文本，不能从链接、订单号或其他页面文字推测。
-    return normalizeTracking(labelled ? labelled[1] : raw.replace(/^[^:：]+[:：]\s*/, ''));
+    const value = field.textContent.trim()
+      .replace(/^(?:tracking\s*(?:id|number)?|运单号|追踪号)\s*[:：#-]\s*/i, '')
+      .replace(/(?:\s+|(?<=\d))See all updates[.!]?\s*$/i, '');
+    const id = normalizeTracking(value);
+    if (/^\d{3}-\d{7}-\d{7}$/.test(id) || /^B[A-Z0-9]{9}$/.test(id) || /^(?:TRACKING|T-\d+$)/.test(id) ||
+        (/^TBA/.test(id) && !/^TBA\d+$/.test(id))) return '';
+    return /^[A-Z0-9][A-Z0-9-]{6,48}[A-Z0-9]$/.test(id) && /\d/.test(id) ? id : '';
   }
 
   function absoluteUrl(value) {
@@ -792,35 +804,46 @@
     return items;
   }
   function merge(old, incoming) {
-    const index = new Map(old.map((p) => [keyOf(p), p]));
-    for (const p of incoming) {
+    // Compare canonical IDs without rewriting saved identifiers or the address editor's keys.
+    const result = old.slice(), slots = new Map();
+    const identity = p => p.source + '/' + normalizeTracking(p.tracking);
+    old.forEach((p, i) => {
+      const id = identity(p);
+      slots.set(id, slots.has(id) ? -1 : i);
+    });
+    for (const input of incoming) {
+      const p = typeof input?.tracking === 'string'
+        ? { ...input, tracking: normalizeTracking(input.tracking) } : input;
       validatePack(p);
-      const q = index.get(keyOf(p));
+      const id = identity(p), slot = slots.get(id) ?? result.length;
+      if (slot < 0) fail('旧记录中存在同来源重复单号，已保留原数据，请核对');
+      slots.set(id, slot);
+      const q = result[slot];
+      const hold = submissionHold(p) || (q && submissionHold(q));
       if (q && signature(q) !== signature(p)) {
         const destination = mergeAddress(q.destination, p.destination);
         const items = completePrices(q, p);
-        if (items) index.set(keyOf(p), { ...q, items, amount: p.amount, review: p.review, destination });
+        if (items) result[slot] = { ...q, items, amount: p.amount, review: hold || p.review, destination };
         else if (!completePrices(p, q))
           fail(p.source + ' · ' + p.tracking + ' 明细冲突，保留原数据。请核实后再导入');
+        else if (hold) result[slot] = { ...q, review: true };
         continue;
       }
       const uncovered = q && (
         (!q.destination && q.orders.some(id => !p.orders.includes(id))) ||
         (!p.destination && p.orders.some(id => !q.orders.includes(id)))
       );
-      index.set(
-        keyOf(p),
-        q
-          ? {
-              ...q,
-              destination: uncovered ? '' : mergeAddress(q.destination, p.destination),
-              orders: unique([...q.orders, ...p.orders]),
-              review: q.review && p.review,
-            }
-          : p,
-      );
+      result[slot] = q
+        ? {
+            ...q,
+            destination: uncovered ? '' : mergeAddress(q.destination, p.destination),
+            orders: unique([...q.orders, ...p.orders]),
+            // A repeated snapshot cannot disprove a previous submission hold.
+            review: q.review || p.review || hold,
+          }
+        : hold ? { ...p, review: true } : p;
     }
-    return [...index.values()];
+    return result;
   }
   // Delivery groups on older order cards can outlive the Track package button.
   // Never synthesize a tracking number or add these rows to the warehouse ledger.
@@ -1427,7 +1450,8 @@
       receipt = r['RECEIPT ID'];
     if (!positive(qty) || !/^\d+$/.test(receipt) || !r.ITEM) fail('收货商品或数量不完整 ' + id);
     const raw = r['TRACKING NUMBERS'];
-    const tracks = unique(raw.split(/[\s,;]+/).map(normalizeTracking));
+    const whole = normalizeTracking(raw);
+    const tracks = validTrack(whole) ? [whole] : unique(raw.split(/[\s,;]+/).map(normalizeTracking));
     const flag = (k) => ({ radio_button_checked: true, radio_button_unchecked: false })[r[k]] ?? null;
     const price = cents(r.PRICE),
       commission = cents(r.COMMISSION),
@@ -1602,7 +1626,7 @@
   function group(rows, key) {
     const m = new Map();
     for (const r of rows) {
-      const k = r[key];
+      const k = key === 'tracking' ? normalizeTracking(r[key]) : r[key];
       if (!m.has(k)) m.set(k, []);
       m.get(k).push(r);
     }
@@ -1682,7 +1706,7 @@
   }
 
   // Browser UI and userscript storage
-  const VERSION = '1.3.4';
+  const VERSION = '1.3.5';
   const legacyId = 'mod-local-reconciliation';
   if (document.querySelector('[data-mod-reconcile-version="' + VERSION + '"]')) return;
   const amazon = location.hostname === 'www.amazon.com';
@@ -1695,8 +1719,11 @@
       const submitted = new Set();
       for (const [key, entry] of Object.entries(records)) {
         const status = entry?.status;
-        if (status === 'submitted' || status === '已报单（本地）') submitted.add(normalizeTracking(key));
-        else if (status !== 'pending' && status !== '待报单') return null;
+        if (['submitted', '已报单（本地）', '已報單（本機）', 'Submitted (local)'].includes(status)) {
+          const id = normalizeTracking(key);
+          if (!id || /\s/.test(id)) return null;
+          submitted.add(id);
+        } else if (!['pending', '待报单', '待報單', 'Pending submission'].includes(status)) return null;
       }
       return { records, submitted };
     } catch (_) { return null; }
@@ -1897,9 +1924,12 @@
       for (const line of db.lines || []) {
         if (line.void === true) continue;
         if (line.tracking) held.add(normalizeTracking(line.tracking));
-        for (const part of text(line.raw).split(/[\s,;]+/)) {
-          const id = normalizeTracking(part);
-          if (validTrack(id)) held.add(id);
+        for (const group of String(line.raw || '').split(/[,;\r\n]+/)) {
+          // Also check a formatted single number before testing individual tokens.
+          for (const part of [group, ...group.split(/\s+/)]) {
+            const id = normalizeTracking(part);
+            if (validTrack(id)) held.add(id);
+          }
         }
       }
       let blocked = 0;

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Amazon 物流号与包裹商品金额助手
 // @namespace    https://github.com/eldridgechen/amazonTrack
-// @version      1.2.13
+// @version      1.2.14
 // @description  从 Amazon 物流详情页精确读取运单号，提供本地复核、导出及 Buying Group 地址分流。
 // @match        https://www.amazon.com/your-orders/*
 // @match        https://www.amazon.com/gp/css/order-history*
@@ -19,7 +19,7 @@
   const BUTTON_ID = 'amazon-tracking-assistant-button';
   const PANEL_ID = 'amazon-tracking-assistant-panel';
   const STORAGE_KEY = 'amazon-tracking-assistant-submissions-v1';
-  const SCRIPT_VERSION = '1.2.13';
+  const SCRIPT_VERSION = '1.2.14';
   const ORDER_RE = /\b\d{3}-\d{7}-\d{7}\b/g;
 
   const text = value => String(value || '').replace(/\s+/g, ' ').trim();
@@ -133,20 +133,34 @@
   function money(amount) { return new Intl.NumberFormat(locale(), { style: 'currency', currency: 'USD' }).format(amount); }
   function stateLabel(value) { return t(({ '已确认': 'confirmed', '待复核': 'review', '待识别': 'unknown', pending: 'pending', submitted: 'submitted' })[value] || 'unknown'); }
 
-  // Amazon 有时会把界面附加的 SEE 一并放进 TBA 单号；只移除严格的末尾后缀。
+  const pendingStates = new Set([undefined, 'pending', '待报单', '待報單', 'Pending submission']);
+  const submissionHold = row => !!(row.sourceSubmitted || row.submitted || !pendingStates.has(row.submissionState));
+
+  // 仅从 TBA 数字单号末尾移除 Amazon 附加的 SEE。
   function normalizeTracking(value) {
-    return text(value).toUpperCase().replace(/^(TBA\d+)SEE$/, '$1');
+    let id = String(value || '').trim().toUpperCase();
+    // Only group known carrier formats. Do not join columns, orders or arbitrary IDs.
+    if (id.length <= 50 && /^[A-Z0-9]+(?:[- \u00a0\u202f\u2010\u2011][A-Z0-9]+)+$/.test(id)) {
+      const compact = id.replace(/[- \u00a0\u202f\u2010\u2011]/g, '');
+      if (/^(?:1Z[A-Z0-9]{16}|TBA\d{12}(?:SEE)?|\d{22})$/.test(compact)) {
+        if (/^\d{8,}[ \u00a0\u202f]\d{8,}$/.test(id)) return '';
+        id = compact;
+      }
+    }
+    return id.replace(/^(TBA\d+)SEE$/, '$1');
   }
 
-  // 这是参考脚本成功使用的字段。不得用页面上其他文本或链接猜测单号。
+  // Only the delivery card is evidence. Never take the first fragment of a split number.
   function trackingFromDeliveryCard(doc) {
     const field = doc.querySelector('.pt-delivery-card-trackingId');
     if (!field) return '';
-
-    const raw = text(field.textContent);
-    const labelled = raw.match(/(?:tracking\s*(?:id|number|#)?|运单号|追踪号)\s*[:#-]\s*([^\s]+)/i);
-    // 未带标签时仅采用该专用字段的完整文本，不能从链接、订单号或其他页面文字推测。
-    return normalizeTracking(labelled ? labelled[1] : raw.replace(/^[^:：]+[:：]\s*/, ''));
+    const value = field.textContent.trim()
+      .replace(/^(?:tracking\s*(?:id|number)?|运单号|追踪号)\s*[:：#-]\s*/i, '')
+      .replace(/(?:\s+|(?<=\d))See all updates[.!]?\s*$/i, '');
+    const id = normalizeTracking(value);
+    if (/^\d{3}-\d{7}-\d{7}$/.test(id) || /^B[A-Z0-9]{9}$/.test(id) || /^(?:TRACKING|T-\d+$)/.test(id) ||
+        (/^TBA/.test(id) && !/^TBA\d+$/.test(id))) return '';
+    return /^[A-Z0-9][A-Z0-9-]{6,48}[A-Z0-9]$/.test(id) && /\d/.test(id) ? id : '';
   }
 
   function absoluteUrl(value) {
@@ -826,8 +840,11 @@
       const submitted = new Set();
       for (const [key, entry] of Object.entries(records)) {
         const status = entry?.status;
-        if (status === 'submitted' || status === '已报单（本地）') submitted.add(normalizeTracking(key));
-        else if (status !== 'pending' && status !== '待报单') return null;
+        if (['submitted', '已报单（本地）', '已報單（本機）', 'Submitted (local)'].includes(status)) {
+          const id = normalizeTracking(key);
+          if (!id || /\s/.test(id)) return null;
+          submitted.add(id);
+        } else if (!['pending', '待报单', '待報單', 'Pending submission'].includes(status)) return null;
       }
       return { records, submitted };
     } catch (_) { return null; }
@@ -889,7 +906,7 @@
         asin: item.asin || '', name: item.name || '', quantity: item.quantity ?? null, price: item.price ?? null
       }));
       const review = !items.length || row.orderConfidence !== '已确认' || row.state !== '已确认' ||
-        !!row.itemConflict || row.submissionState === 'submitted';
+        !!row.itemConflict || submissionHold(row);
       // Keep unresolved tracking numbers visible for review without inventing a unit.
       if (!items.length) items.push({ asin: '', name: '', quantity: null, price: null });
       return { source, tracking: row.tracking, orders: row.orders, destination: row.destination || '',

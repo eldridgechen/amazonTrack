@@ -551,3 +551,18 @@ test('仅采集配送地址，忽略姓名和账单，合包多地址无法归�
     '',
   );
 });
+
+test('MOD 已有分段收货号与来源包裹按同号核对，多号仍需拆分', () => {
+  const tracking = '1Z0000000000000001';
+  const formatted = '1Z 000000 00 00000001';
+  const receipt = raw => parseRow({ ...row, 'TRACKING NUMBERS': raw }, 'lines');
+  assert.equal(receipt(formatted).tracking, tracking);
+  assert.equal(receipt(formatted + ' ' + p.tracking).tracking, '');
+  assert.equal(receipt('94000000000 00000000001').tracking, '');
+  const result = reconcile({ ...db, packs: [{ ...p, tracking }], lines: [{ ...line, tracking: formatted }],
+    orders: [{ tracking: formatted.replaceAll(' ', '-'), status: 'RECEIVED' }] });
+  assert.equal(result.length, 1);
+  assert.equal(result[0].tracking, tracking);
+  assert.equal(result[0].orders.length, 1);
+  assert.equal(result[0].received, 4);
+});

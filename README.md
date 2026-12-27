@@ -8,14 +8,14 @@
 
 同一批订单用一个入口读取即可。
 
-- [Amazon 物流助手 1.2.13](https://raw.githubusercontent.com/eldridgechen/amazonTrack/main/amazon-tracking-assistant.user.js) 在已有结果勾选包裹，点「按地址分流 · JSON」，填写该浏览器固定的来源别名。
-- [MOD 对账助手 1.3.4](https://raw.githubusercontent.com/eldridgechen/amazonTrack/main/mod-reconcile.user.js) 在 Amazon 端点「导出此来源」。原有含地址的 mod-amazon-2 文件也可直接使用。
+- [Amazon 物流助手 1.2.14](https://raw.githubusercontent.com/eldridgechen/amazonTrack/main/amazon-tracking-assistant.user.js) 在已有结果勾选包裹，点「按地址分流 · JSON」，填写该浏览器固定的来源别名。
+- [MOD 对账助手 1.3.5](https://raw.githubusercontent.com/eldridgechen/amazonTrack/main/mod-reconcile.user.js) 在 Amazon 端点「导出此来源」。原有含地址的 mod-amazon-2 文件也可直接使用。
 
-在 AmazonTrack Desktop 0.3.4 b14 的「包裹工作台」点「按地址分流」，选择 JSON 文件，用当前 Deal 的完整仓库地址核对。相同门牌、不同单元分别处理。缺地址、多平台共址、订单关联或单号有冲突会留待复核。Amazon 是购买渠道，收货平台按包裹判断。
+在 AmazonTrack Desktop 0.3.4 b15 的「包裹工作台」点「按地址分流」，选择 JSON 文件，用当前 Deal 的完整仓库地址核对。相同门牌、不同单元分别处理。缺地址、多平台共址、订单关联或单号有冲突会留待复核。Amazon 是购买渠道，收货平台按包裹判断。
 
 核对会员标识、商品和已报单号后，手动将候选单号粘贴到 [Buying Group](https://buyinggroup.com/faqs) 的 Tracking Management → Tracking Import。助手不会执行 Commit、报单或付款。JSON 包含收货地址、订单与商品，请私下保管，不要上传。常规 CSV、TSV 和诊断不含地址。工作台维护在独立的私有仓库。
 
-## MOD 对账助手 1.3.4
+## MOD 对账助手 1.3.5
 
 同一页面、来源和范围内优先复用两分钟内的成功结果。需要复查时可勾选「本次重新读取」，或在 Amazon 页面选择「重新读取当前页」。中止、验证或分页失败时不以半份记录覆盖原快照。切换浏览器环境时请核实来源别名。
 
@@ -33,6 +33,12 @@
 
 [安装或更新 Amazon 物流号与包裹商品金额助手](https://raw.githubusercontent.com/eldridgechen/amazonTrack/main/amazon-tracking-assistant.user.js)
 
+### 1.2.14 分段单号与旧版报单标记
+
+搭配 MOD 对账助手 1.3.5 和 Desktop 0.3.4 b15 使用。Amazon 专用物流字段、已报标记和桌面查重统一识别常见分段的 TBA、UPS 1Z 和 22 位数字单号。已报、待复核或状态异常的包裹不进入可复制清单。只将地址用于平台归类，会员标识和平台回执仍需单独核对。
+
+按原名更新并保留存储。若安装入口的版本低于本地测试版，请使用配套的本地文件。遇到人机验证时先停止，验证完成后再核对当前订单。两份助手选一个读取即可。
+
 ### 1.2.13 配送组换序与报单查重
 
 同一订单下的配送组换序不会多算件数。同款确实分成多组时分别保留。两分钟内只发生组内商品或配送组排序变化时，可复用本页同一来源的完整预核结果。数量、地址或来源变化会重新核对。遇到人机验证即停。升级后请用一份最新预核文件替换旧预览，避免混用旧版按位置编号的文件。
@@ -41,7 +47,7 @@
 
 ### 1.2.12 预核最新订单
 
-在 Amazon 美国站英文订单列表选择「预核最新订单」（英文界面为 Preview latest orders），输入当前隔离浏览器的来源别名。也可使用 MOD 对账助手 1.3.4 的同名按钮，选其中一个即可。先看提示里的下单日和订单数。读取范围限本页最新日期、待发货或在途的配送组，普通商品行和轮播卡分别计数。已有地址优先复用，缺地址的订单最多各读取一次详情。两分钟内同一页面、来源和内容复用完整预核结果，遇验证或账户变化停止。
+在 Amazon 美国站英文订单列表选择「预核最新订单」（英文界面为 Preview latest orders），输入当前隔离浏览器的来源别名。也可使用 MOD 对账助手 1.3.5 的同名按钮，选其中一个即可。先看提示里的下单日和订单数。读取范围限本页最新日期、待发货或在途的配送组，普通商品行和轮播卡分别计数。已有地址优先复用，缺地址的订单最多各读取一次详情。两分钟内同一页面、来源和内容复用完整预核结果，遇验证或账户变化停止。
 
 在本机工作台按地址分流，选择 Amazon-Precheck 文件。附加会员标识变化不影响仓库判断，仍要核实会员归属。仅显示待补物流，预核不会发货、生成物流号、写入 MOD 记录或代报。发货后重新用正式物流文件核对，粘贴已有的 Tracking 或 Carrier 内容，排除重复后再人工复核。
 
