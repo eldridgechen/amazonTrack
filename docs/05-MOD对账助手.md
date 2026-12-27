@@ -1,6 +1,6 @@
 # MOD 对账助手使用说明
 
-适用版本 **1.3.4** · [安装或更新 MOD 对账助手](../mod-reconcile.user.js) · [项目仓库](https://github.com/eldridgechen/amazonTrack)
+适用版本 **1.3.4** · [安装或更新 MOD 对账助手](https://raw.githubusercontent.com/eldridgechen/amazonTrack/main/mod-reconcile.user.js) · [项目仓库](https://github.com/eldridgechen/amazonTrack)
 
 **先核收货地址，再核物流和件数，最后按实际 GROUP 核价。** 同一个 Amazon 账号可能同时有自用单、其他平台订单和 MOD 订单。只有收货地址与 MOD 仓库清单匹配，才把该包裹计入 MOD 应收数量。
 

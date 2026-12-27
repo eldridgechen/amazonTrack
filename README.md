@@ -4,10 +4,12 @@
 
 ## 按订单收货地址分流到 Buying Group、MOD 或 BFMR
 
-只需选其一，无需重复读取 Amazon。
+在装有篡改猴（Tampermonkey）的 Chrome 中，点击下方脚本名即可安装或更新。若页面只显示源码，复制链接，在篡改猴「管理面板 → 实用工具 → 从 URL 安装」打开。核对名称和版本，按原名更新并保留存储。
 
-- [Amazon 物流助手 1.2.13](amazon-tracking-assistant.user.js) 在已有结果勾选包裹，点「按地址分流 · JSON」，填写该浏览器固定的来源别名。
-- [MOD 对账助手 1.3.4](mod-reconcile.user.js) 在 Amazon 端点「导出此来源」。原有含地址的 mod-amazon-2 文件也可直接使用。
+同一批订单用一个入口读取即可。
+
+- [Amazon 物流助手 1.2.13](https://raw.githubusercontent.com/eldridgechen/amazonTrack/main/amazon-tracking-assistant.user.js) 在已有结果勾选包裹，点「按地址分流 · JSON」，填写该浏览器固定的来源别名。
+- [MOD 对账助手 1.3.4](https://raw.githubusercontent.com/eldridgechen/amazonTrack/main/mod-reconcile.user.js) 在 Amazon 端点「导出此来源」。原有含地址的 mod-amazon-2 文件也可直接使用。
 
 在 AmazonTrack Desktop 0.3.4 b14 的「包裹工作台」点「按地址分流」，选择 JSON 文件，用当前 Deal 的完整仓库地址核对。相同门牌、不同单元分别处理。缺地址、多平台共址、订单关联或单号有冲突会留待复核。Amazon 是购买渠道，收货平台按包裹判断。
 
@@ -17,7 +19,7 @@
 
 同一页面、来源和范围内优先复用两分钟内的成功结果。需要复查时可勾选「本次重新读取」，或在 Amazon 页面选择「重新读取当前页」。中止、验证或分页失败时不以半份记录覆盖原快照。切换浏览器环境时请核实来源别名。
 
-[安装或更新独立油猴脚本](mod-reconcile.user.js) · [使用说明](docs/05-MOD对账助手.md)
+[安装或更新独立油猴脚本](https://raw.githubusercontent.com/eldridgechen/amazonTrack/main/mod-reconcile.user.js) · [使用说明](docs/05-MOD对账助手.md)
 
 先在 MOD 的 Deals → Locations 同步仓库地址。仅地址匹配的 Amazon 包裹参与物流对账，缺地址可逐条补录。支持隔离浏览器中的 Amazon 文件合并、MOD 收货核对和按实际 GROUP 核价。未绑定 Commit 的收货行可按同一 Deal 的同期报价复核，疑似扣减 1% 单独标记。原订单整理脚本可以继续独立使用。
 
@@ -29,7 +31,7 @@
 
 ## Amazon 订单整理助手
 
-[安装或更新 Amazon 物流号与包裹商品金额助手](amazon-tracking-assistant.user.js)
+[安装或更新 Amazon 物流号与包裹商品金额助手](https://raw.githubusercontent.com/eldridgechen/amazonTrack/main/amazon-tracking-assistant.user.js)
 
 ### 1.2.13 配送组换序与报单查重
 
@@ -90,8 +92,8 @@ Tampermonkey userscript for Amazon US order history. It reads every package page
 ## Install
 
 1. Install Tampermonkey in your browser.
-2. Create a new script and paste the content of `amazon-tracking-assistant.user.js`.
-3. Save, open Amazon US order history, wait for the desired orders to load, and select **提取物流号及商品金额**.
+2. Open the [Amazon userscript](https://raw.githubusercontent.com/eldridgechen/amazonTrack/main/amazon-tracking-assistant.user.js) and confirm the installation or update in Tampermonkey. Keep your existing script data.
+3. Open Amazon US order history, wait for the desired orders to load, and select **提取物流号及商品金额**.
 
 The script only reads pages with same-origin authenticated `fetch` requests. It does not place orders, change order data, or submit forms.
 
