@@ -389,6 +389,276 @@ for (const mod of [false, true]) {
     assert.deepEqual(page.writes, []);
   });
 
+  const postNumber = '9400000000000000000001';
+  const tracker = (n, status, step, id = '', event = '') =>
+    '<h1 class="pt-promise-main-slot">Arriving Wednesday</h1>' +
+    '<div class="pt-status-header"><div class="pt-status-statuses"><h1 class="pt-status-main-status">' +
+    status + '</h1><div class="pt-status-secondary-status">' + event + '</div></div>' +
+    '<div class="pt-status-milestones" aria-label="Delivery status: ' + status + '; Step ' + step +
+    ' of 4."><img aria-label="Out for delivery: Incomplete"><img aria-label="Delivered: Incomplete"></div></div>' +
+    (id ? '<div class="pt-delivery-card-wrapper"><div><h3>Shipped with USPS</h3>' +
+      '<div class="pt-delivery-card-trackingId">Tracking ID: ' + id + '</div></div></div>' : '') + details(n);
+  const shippedTracker = n => tracker(n, 'Shipped', 2, postNumber, 'Package left the shipper facility');
+
+  test(prefix + ' 物流详情的已发货、离开发货方和当前步骤应覆盖仅有预计日期的卡片', async () => {
+    const page = checkSetup(latestCard(1, [[4]]));
+    page.response = () => ({ body: shippedTracker(1) });
+    await page.check();
+    assert.match(page.result(), /预计送达 周三.*物流 · 已出号 · USPS · 已发货 · 已离开发货方设施 · 第 2\/4 步/);
+    assert.match(page.result(), /平台收货 · 待确认/);
+    assert.doesNotMatch(page.result(), /派送中|显示送达|已收货|已入库|已揽收|运输进度待核/);
+    assert.ok(page.result().includes(postNumber));
+    assert.deepEqual(page.log, ['/progress-tracker/package']);
+    assert.deepEqual(page.writes, []);
+  });
+
+  test(prefix + ' 物流详情未出号也能核实 Ordered，不能把未完成节点当作送达', async () => {
+    const page = checkSetup(latestCard(1, [[4, 3]]).replace('pkg=0', 'itemId=ITEM0001'));
+    page.response = () => ({ body: tracker(1, 'Ordered', 1) });
+    await page.check();
+    assert.match(page.result(), /7 件 · 订单 · 已下单 · 预计送达 周三.*物流 · 未显示物流号 · 第 1\/4 步/);
+    assert.doesNotMatch(page.result(), /已发货|派送中|显示送达|已签收|USPS/);
+    assert.deepEqual(page.writes, []);
+  });
+
+  test(prefix + ' 物流详情只属于实际配送组，重排复用不串进度、不增加读取', async () => {
+    const page = checkSetup(latestCard(1, [[4], [2]]).replace('pkg=0', 'shipmentId=SHIP001&amp;packageIndex=1')
+      .replace('pkg=1', 'itemId=ITEM0001'));
+    page.response = (path, url) => ({ body: url.searchParams.has('itemId') ? tracker(1, 'Ordered', 1) : shippedTracker(1) });
+    await page.check();
+    assert.match(page.result(), /…0000001 \/ 1 · 4 件 .*USPS.*第 2\/4 步/);
+    assert.match(page.result(), /…0000001 \/ 2 · 2 件 .*未显示物流号 · 第 1\/4 步/);
+    const card = page.document.querySelector('.order-card');
+    card.append(card.querySelector('.delivery-box'));
+    page.listeners.get('focus')();
+    await page.check();
+    assert.match(page.result(), /…0000001 \/ 2 · 4 件 .*USPS.*第 2\/4 步/);
+    assert.match(page.result(), /…0000001 \/ 1 · 2 件 .*未显示物流号 · 第 1\/4 步/);
+    assert.equal(page.log.length, 2);
+    assert.deepEqual(page.writes, []);
+  });
+
+  test(prefix + ' 物流详情不能采信同单换包裹或换商品的响应', async () => {
+    for (const param of ['packageIndex', 'shipmentId', 'itemId']) {
+      const page = checkSetup(latestCard(1, [[1], [1]]).replace('pkg=0', param + '=1'));
+      page.response = (p, url) => {
+        url.searchParams.set(param, '2');
+        return { body: shippedTracker(1), url: url.href };
+      };
+      await page.check();
+      assert.match(page.result(), /已停止/);
+      assert.doesNotMatch(page.result(), /USPS|已发货|94000/);
+      assert.equal(page.log.length, 1);
+      assert.deepEqual(page.writes, []);
+    }
+  });
+
+  test(prefix + ' 物流详情拒绝歧义、冲突和无关文案，不把 Amazon 送达当平台收货', async () => {
+    const shipped = shippedTracker(1);
+    for (const [body, expected] of [
+      [shipped.replace('Step 2 of 4', 'Step 4 of 4'), /进度冲突/],
+      [shipped.replace('status: Shipped', 'status: Delivered'), /进度冲突/],
+      [shipped + '<div class="pt-status-statuses"><h1 class="pt-status-main-status">Delivered</h1></div>', /进度冲突/],
+      [shipped.replace('Shipped with USPS', 'Shipped with Private').replace('Package left the shipper facility', 'Private 43210, Delivered'), /已发货 · 第 2\/4 步/],
+      [tracker(1, 'Out for delivery', 3, postNumber), /派送中 · 第 3\/4 步/],
+      [tracker(1, 'Delivered', 4, postNumber), /Amazon 显示送达 · 第 4\/4 步/],
+      [tracker(2, 'Delivered', 4, postNumber), /关联待复核/],
+      [tracker(2, 'Ordered', 1), /未显示物流号/],
+      [shipped.replace('Shipped</h1>', 'Delivered to Private</h1>'), /运输进度待核|进度冲突/],
+    ]) {
+      const page = checkSetup(latestCard(1, [[1]]));
+      page.response = () => ({ body });
+      await page.check();
+      const out = page.result();
+      assert.match(out, expected);
+      assert.match(out, /平台收货 · 待确认/);
+      assert.doesNotMatch(out, /Private|43210|已收货|已入库|已签收/);
+      if (/进度冲突|待复核|未显示物流号|运输进度待核/.test(out))
+        assert.doesNotMatch(out, /Amazon 显示送达|第 \d\/|已离开发货方设施/);
+      assert.deepEqual(page.writes, []);
+    }
+    const page = checkSetup(latestCard(1, [[1]]).replace('Arriving Wednesday', 'Delivered Friday'));
+    page.response = () => ({ body: shipped });
+    await page.check();
+    assert.match(page.result(), /进度冲突/);
+    assert.doesNotMatch(page.result(), /Amazon 显示送达|已离开发货方设施/);
+  });
+
+  test(prefix + ' 物流详情当前页只核对本包，零额外请求，链接或进度变化时清除', async () => {
+    const check = page => {
+      const read = [...(mod ? page.shadow() : page.document).querySelectorAll('button')].find(b => b.textContent === '核对本页物流');
+      assert.ok(read);
+      return read.onclick({ isTrusted: true });
+    };
+    for (const [body, expected] of [[shippedTracker(1), /USPS · 已发货 · 已离开发货方设施 · 第 2\/4 步/],
+      [tracker(1, 'Ordered', 1), /已下单.*预计送达 周三.*未显示物流号 · 第 1\/4 步/],
+      [shippedTracker(2), /关联待复核/]]) {
+      const page = fixture(mod, body, 'https://www.amazon.com/progress-tracker/package?orderId=' + order(1) + '&itemId=ITEM001');
+      // Unlike URL, window.location has no searchParams property.
+      const url = page.context.location;
+      page.context.location = { get href() { return url.href; }, origin: url.origin, pathname: url.pathname,
+        hostname: url.hostname, set search(v) { url.search = v; } };
+      const result = () => mod ? page.panel() : page.shadow().querySelector('[role=status]')?.textContent || '';
+      await check(page);
+      assert.match(result(), expected);
+      assert.match(result(), /平台收货 · 待确认/);
+      if (body === shippedTracker(2)) assert.doesNotMatch(result(), /USPS|94000|已发货/);
+      page.document.querySelector('.pt-status-main-status').textContent = 'Delivered';
+      page.listeners.get('focus')();
+      assert.equal(result(), '');
+      await check(page);
+      page.context.location.search = '?orderId=' + order(1) + '&itemId=ITEM002';
+      page.listeners.get('popstate')();
+      assert.equal(result(), '');
+      assert.deepEqual(page.log, []);
+      assert.deepEqual(page.writes, []);
+    }
+  });
+
+  if (!mod) {
+    test('Amazon 物流详情常规提取保留已验证的运输节点，合包冲突不沿用先读进度', async () => {
+      const card = n => latestCard(n, [[1]]).replace('class="order-card"', 'class="order-card" data-order-id="' + order(n) + '"');
+      for (const combined of [false, true]) {
+        const page = fixture(false, card(1) + (combined ? card(2) : ''));
+        page.response = (p, url) => {
+          if (p.includes('order-details')) return { body: price };
+          const isFirst = url.searchParams.get('orderId') === order(1);
+          return { body: (isFirst ? shippedTracker(1) : tracker(2, 'Delivered', 4, postNumber)) +
+            (combined ? details(isFirst ? 2 : 1) : '') };
+        };
+        await page.read();
+        const row = page.document.querySelector('tbody tr').textContent;
+        if (combined) {
+          assert.match(row, /进度冲突/);
+          assert.doesNotMatch(row, /Amazon 显示送达|已离开发货方设施/);
+        } else assert.match(row, /预计送达 周三.*USPS · 已发货 · 已离开发货方设施 · 第 2\/4 步/);
+      }
+    });
+  }
+
+  test(prefix + ' 物流详情订单页原地更换配送链接，清除旧的单号和进度', async () => {
+    const page = checkSetup(latestCard(1, [[1]]).replace('pkg=0', 'itemId=ITEM1'));
+    page.response = () => ({ body: shippedTracker(1) });
+    await page.check();
+    assert.ok(page.result().includes(postNumber));
+    page.document.querySelector('.delivery-box a').href =
+      '/progress-tracker/package?orderId=' + order(1) + '&itemId=ITEM2';
+    page.listeners.get('focus')();
+    assert.doesNotMatch(page.result(), /94000|USPS/);
+    page.response = () => ({ body: tracker(1, 'Ordered', 1) });
+    await page.check();
+    assert.match(page.result(), /第 1\/4 步/);
+    assert.equal(page.log.length, 2);
+    assert.deepEqual(page.writes, []);
+  });
+
+  test(prefix + ' 物流详情同号矛盾的节点保留单号和查重，不能同时显示送达和发货', async () => {
+    const page = checkSetup(latestCard(1, [[1]]) + latestCard(2, [[2]]));
+    page.response = (p, url) => ({ body: url.searchParams.get('orderId') === order(1)
+      ? shippedTracker(1) + details(2) : tracker(2, 'Delivered', 4, postNumber) + details(1) });
+    await page.check();
+    assert.equal(page.result().split(postNumber).length, 2);
+    assert.match(page.result(), /查重.*同号合并/);
+    assert.equal(page.result().split('进度冲突').length - 1, 2);
+    assert.doesNotMatch(page.result(), /Amazon 显示送达|已离开|已入库/);
+    assert.match(page.result(), /平台收货 · 待确认/);
+    assert.deepEqual(page.writes, []);
+  });
+
+  test(prefix + ' 物流详情同单不同导航参数不能把同一配送入口重复读两次', async () => {
+    const body = latestCard(1, [[1], [2]]).replace('pkg=0', 'shipmentId=SHIP1&amp;packageIndex=2&amp;ref_=a')
+      .replace('pkg=1', 'packageIndex=2&amp;shipmentId=SHIP1&amp;ref_=b');
+    for (const bad of [body, latestCard(1, [[2]]).replace('pkg=0', 'itemId=A&amp;itemId=B')]) {
+      const page = checkSetup(bad);
+      page.response = () => ({ body: shippedTracker(1) });
+      await page.check();
+      assert.deepEqual(page.log, []);
+      assert.doesNotMatch(page.result(), /USPS|已发货|94000/);
+      assert.deepEqual(page.writes, []);
+    }
+  });
+
+  test(prefix + ' 物流详情多单同包与单页证据变动时不沿用上一个单号', async () => {
+    const page = fixture(mod, shippedTracker(1) + details(2),
+      'https://www.amazon.com/progress-tracker/package?orderId=' + order(1) + '&shipmentId=SHIP1&packageIndex=1');
+    const entry = [...(mod ? page.shadow() : page.document).querySelectorAll('button')]
+      .find(b => b.textContent === '核对本页物流');
+    const result = () => mod ? page.panel() : page.shadow().querySelector('[role=status]')?.textContent || '';
+    await entry.onclick({ isTrusted: true });
+    assert.match(result(), /…0000001.*…0000002/);
+    assert.ok(result().includes(postNumber));
+    const anchor = page.document.querySelector('a[href*="order-details"]');
+    anchor.href = anchor.href.replace('order-details', 'invalid-order-details');
+    page.listeners.get('focus')();
+    assert.equal(result(), '');
+    await entry.onclick({ isTrusted: true });
+    assert.match(result(), /关联待复核/);
+    assert.doesNotMatch(result(), /USPS|94000|已发货/);
+    assert.deepEqual(page.log, []);
+    assert.deepEqual(page.writes, []);
+  });
+
+  test(prefix + ' 物流详情明确遇人机验证立即提示处理，不重试、不展示半批单号', async () => {
+    for (const gate of [
+      { body: '<h4>Check the box to continue.</h4><label>I am human</label>' },
+      { body: '<div><label>I am human</label><button>Continue shopping</button></div>' },
+      { url: 'https://www.amazon.com/checkpoint/continue?ref_=PRIVATE' },
+    ]) {
+      const page = checkSetup(latestCard(1, [[1], [2], [1]]));
+      page.response = () => page.log.length === 1 ? { body: shippedTracker(1) } : gate;
+      await page.check();
+      assert.equal(page.log.length, 2);
+      assert.match(page.result(), /已停止.*请在 Amazon 完成人机验证.*未自动重试/);
+      assert.doesNotMatch(page.result(), /USPS|94000|PRIVATE|https/);
+      assert.deepEqual(page.downloads, []);
+      assert.deepEqual(page.writes, []);
+    }
+    const page = checkSetup(latestCard(1, [[1]]));
+    page.response = () => ({ status: 429, body: '<button>Continue shopping</button>' });
+    await page.check();
+    assert.doesNotMatch(page.result(), /请在 Amazon 完成人机验证/);
+  });
+
+  test(prefix + ' 物流详情单页同号标记实时拦截，不显示错误地址或未经核实的关联', async () => {
+    const page = fixture(mod, shippedTracker(1), 'https://www.amazon.com/progress-tracker/package?orderId=' +
+      order(1) + '&shipmentId=SHIP001&packageIndex=1');
+    const entry = [...(mod ? page.shadow() : page.document).querySelectorAll('button')]
+      .find(b => b.textContent === '核对本页物流');
+    const result = () => mod ? page.panel() : page.shadow().querySelector('[role=status]')?.textContent || '';
+    await entry.onclick({ isTrusted: true });
+    assert.match(result(), /待核对平台历史/);
+    page.context.localStorage.getItem = key => key === stateKey ?
+      JSON.stringify({ [postNumber]: { status: '已报单（本地）' } }) : null;
+    page.listeners.get('storage')({ key: stateKey });
+    assert.equal(result(), '');
+    await entry.onclick({ isTrusted: true });
+    assert.match(result(), /平台收货 · 待确认/);
+    assert.match(result(), /本地同号，已拦截/);
+    assert.doesNotMatch(result(), /已入库|平台已收|已签收/);
+    assert.deepEqual(page.log, []);
+    assert.deepEqual(page.writes, []);
+  });
+
+  if (!mod) {
+    test('Amazon 物流详情独立入口支持英文与繁中，状态仅取当前节点', async () => {
+      for (const [lang, title, match] of [
+        ['en', 'Check this package', /USPS · Shipped · Left the shipper facility · Step 2\/4/],
+        ['zh-TW', '核對本頁物流', /USPS · 已出貨 · 已離開出貨方設施 · 第 2\/4 步/],
+      ]) {
+        const page = fixture(false, shippedTracker(1),
+          'https://www.amazon.com/progress-tracker/package?orderId=' + order(1) + '&itemId=ITEM', lang);
+        const entry = page.document.getElementById('amazon-tracking-assistant-button-latest');
+        assert.equal(entry.textContent, title);
+        await entry.onclick({ isTrusted: true });
+        const result = page.shadow().querySelector('[role=status]');
+        assert.match(result.textContent, match);
+        assert.equal(result.querySelector('span').style.whiteSpace, 'nowrap');
+        assert.deepEqual(page.log, []);
+        assert.deepEqual(page.writes, []);
+      }
+    });
+  }
+
   test(prefix + ' 四单七组只有一组出号时，预计送达、运输进度、报单和平台收货分开核对', async () => {
     const page = checkSetup(latestCard(1, [[4, 3]]) + latestCard(2, [[4], [4], [4]]) +
       latestCard(3, [[4, 4, 4], [2]]) + latestCard(4, [[4]]));
@@ -769,23 +1039,23 @@ for (const mod of [false, true]) {
     }
   });
 
-  test(prefix + ' L08 物流和订单详情共用请求间隔，耗时超过一秒后可直接继续', async () => {
+  test(prefix + ' L08 物流和订单详情共用请求间隔，耗时超过两秒后可直接继续', async () => {
     const page = fixture(mod, cards(3));
     page.response = path => {
       const n = Number(path.split('/').pop());
-      page.advance(path.includes('order-details') ? 1200 : 250);
+      page.advance(path.includes('order-details') ? 2200 : 250);
       return { body: path.includes('order-details') ? price : delivery(n, details(n)) };
     };
     await page.read();
     assert.deepEqual(page.rows(), [1, 2, 3].map(number));
     assert.deepEqual(page.log, [1, 2, 3].flatMap(n => ['/progress-tracker/' + n, '/gp/your-account/order-details']));
-    assert.deepEqual(page.times.map(at => at - page.times[0]), [0, 1000, 2200, 3200, 4400, 5400]);
-    assert.deepEqual(page.delays, [750, 750, 750]);
+    assert.deepEqual(page.times.map(at => at - page.times[0]), [0, 2000, 4200, 6200, 8400, 10400]);
+    assert.deepEqual(page.delays, [1750, 1750, 1750]);
     await page.read();
     assert.equal(page.times.length, 6);
     await page.read(true);
     assert.equal(page.times.length, 12);
-    assert.ok(page.times.slice(1).every((at, i) => at - page.times[i] >= 1000));
+    assert.ok(page.times.slice(1).every((at, i) => at - page.times[i] >= 2000));
   });
 
   test(prefix + ' L08 间隔内停止、换页、登录或验证时不请求下一页，未尝试数不包含已开始的物流页', async () => {
@@ -802,7 +1072,7 @@ for (const mod of [false, true]) {
         };
         await page.read();
         assert.deepEqual(page.log, ['/progress-tracker/1']);
-        assert.deepEqual(page.delays, [1000]);
+        assert.deepEqual(page.delays, [2000]);
         assert.deepEqual(page.rows(), detail ? [] : [number(1)]);
         assert.match(page.panel(), /未尝试\s*2/);
         assert.match(page.panel(), action === 'stop' ? /手动中止/ : /验证|页面变化/);
@@ -818,14 +1088,14 @@ for (const mod of [false, true]) {
     page.onWait = () => { if (page.delays.length === 2) page.stop(); };
     await page.read();
     assert.deepEqual(page.log, ['/progress-tracker/1', '/gp/your-account/order-details']);
-    assert.deepEqual(page.delays, [1000, 1000]);
+    assert.deepEqual(page.delays, [2000, 2000]);
     assert.deepEqual(page.rows(), []);
     assert.match(page.panel(), /手动中止.*未尝试\s*2/);
     page.advance(120000);
     assert.equal(page.log.length, 2);
     await page.read();
     assert.deepEqual(page.rows(), [1, 2, 3].map(number));
-    assert.deepEqual(page.times.slice(2).map(t => t - page.times[2]), [0, 1000, 2000, 3000, 4000]);
+    assert.deepEqual(page.times.slice(2).map(t => t - page.times[2]), [0, 2000, 4000, 6000, 8000]);
   });
 
   test(prefix + ' L08 进行中中止会取消请求，之后只能由用户重读，保持间隔并恢复控件', async () => {
@@ -861,7 +1131,7 @@ for (const mod of [false, true]) {
         await page.read();
         assert.equal(page.log.length, detail ? 5 : 4);
         assert.deepEqual(page.rows(), [1, 2, 3].map(number));
-        assert.ok(page.times.slice(1).every((at, i) => at - page.times[i] >= 1000));
+        assert.ok(page.times.slice(1).every((at, i) => at - page.times[i] >= 2000));
         assert.doesNotMatch(page.panel(), /中止|未尝试/);
       }
     }

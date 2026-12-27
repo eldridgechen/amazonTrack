@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MOD 对账助手 · Amazon 多账号
 // @namespace    https://github.com/eldridgechen/amazonTrack/mod
-// @version      1.3.7
+// @version      1.3.8
 // @description  采集 Amazon 包裹，核对 MaxOutDeals 收货，支持本机按地址分流至 Buying Group
 // @match        https://www.amazon.com/your-orders/*
 // @match        https://www.amazon.com/gp/css/order-history*
@@ -351,13 +351,14 @@
   let amazonPageRevision = 0;
   // One queue for both kinds of request in this userscript and document.
   // A local pacing choice, not a guarantee about the site's limits.
-  const amazonInterval = 1000;
+  const amazonInterval = 2000;
   let nextAmazonRequest = 0, amazonStopped = false, inFlight;
   function stopAmazon(manual = true) {
     amazonStopped = manual;
     inFlight?.abort();
   }
   class AmazonReadStop extends Error {}
+  class AmazonVerification extends AmazonReadStop {}
   class AmazonPageError extends Error {}
 
   function amazonAccount(doc = document) {
@@ -365,20 +366,31 @@
   }
 
   const amazonBlockedPath = /(?:signin|sign-in|login|captcha|checkpoint|challenge|\/ap\/(?:cvf|mfa)|\/ax\/claim\/verify)/i;
+  function needsVerification(doc) {
+    if (doc.querySelector('#captchacharacters,#auth-captcha-image,form[action*="validateCaptcha"],input[name="cvf_captcha_input"]'))
+      return true;
+    if ([...doc.querySelectorAll('title,h1,h2,h3,h4')].some(node =>
+      /^(?:check the box to continue|verify you are human|robot check|captcha)[.!]?$/i.test(text(node.textContent)))) return true;
+    return [...doc.querySelectorAll('label')].some(node => /^I am human[.!]?$/i.test(text(node.textContent))) &&
+      [...doc.querySelectorAll('button,input[type="submit"]')].some(node =>
+        /^Continue shopping$/i.test(text(node.textContent || node.value)));
+  }
+
   function amazonRestricted(doc) {
     if (doc === document && amazonBlockedPath.test(location.pathname)) return true;
+    if (needsVerification(doc)) return true;
     const account = amazonAccount(doc);
     if (/^(?:hello,?\s*)?(?:sign[ -]?in|log[ -]?in|登录|登入)$/i.test(account)) return true;
     if (doc !== document && account && amazonAccount() && account !== amazonAccount()) return true;
     if (doc.querySelector(
-      '#captchacharacters,#auth-captcha-image,#ap_password,#ap_email,#authportal-main-section,#auth-mfa-form,' +
-      'form[name="signIn"],form[action*="signin"],form[action*="validateCaptcha"],' +
-      'form[action*="checkpoint"],form[action*="captcha"],input[name="cvf_captcha_input"]',
+      '#ap_password,#ap_email,#authportal-main-section,#auth-mfa-form,' +
+      'form[name="signIn"],form[action*="signin"],' +
+      'form[action*="checkpoint"],form[action*="captcha"]',
     )) return true;
     const challenge = /^(?:amazon(?:\.com)?\s*[:–-]?\s*)?(?:sign[ -]?in|robot check|captcha|security check|verify (?:your identity|you are human)|authentication required|too many requests|service unavailable|access denied|rate limit exceeded|登录|登入|请完成验证|請完成驗證)(?=\s|$|[.:!：])/i;
     for (const heading of doc.querySelectorAll('title,h1,h2,h3,h4')) {
       const label = text(heading.textContent);
-      if (challenge.test(label) || /^check the box to continue[.!]?$/i.test(label)) return true;
+      if (challenge.test(label)) return true;
     }
     const human = /(?:sorry,?\s*)?we (?:just )?need to make sure you['’]re not a robot|enter the characters you see (?:below|in this image)|automated access to amazon data|click the button below to continue shopping|too many requests|rate limit exceeded|please verify (?:that )?you are (?:a )?human|请输入图中显示的字符|請輸入圖中顯示的字元/i;
     for (const p of doc.querySelectorAll('p,body > div,body > span,body')) {
@@ -388,6 +400,7 @@
     return false;
   }
 
+  const onTracker = () => /^\/(?:gp\/)?progress-tracker\/package\/?$/i.test(location.pathname);
   function amazonLinks() {
     const tracker = /\/progress-tracker(?:\/|$)/i.test(location.pathname);
     // Never re-request the open tracker or follow unrelated cards when it has no number.
@@ -440,17 +453,25 @@
       inFlight = globalThis.AbortController ? new AbortController() : null;
       nextAmazonRequest = Date.now() + amazonInterval;
       started?.();
-      const response = await fetch(url, { credentials: 'include', redirect: trackerOrder ? 'error' : 'follow', signal: inFlight?.signal });
+      const source = absoluteUrl(url);
+      const tracker = trackerOrder || trackerOrderId(source);
+      const response = await fetch(url, { credentials: 'include', redirect: tracker ? 'error' : 'follow', signal: inFlight?.signal });
       guard();
       const target = absoluteUrl(response.url || url);
+      if (target?.origin === location.origin && /^\/checkpoint\/continue\/?$/i.test(target.pathname))
+        throw new AmazonVerification();
       if (!target || target.origin !== location.origin ||
-          (trackerOrder && !recentTracker(target.href, trackerOrder)) ||
+          (tracker && (!recentTracker(target.href, tracker) || !trackerGroup(source) ||
+            trackerGroup(source) !== trackerGroup(target))) ||
           amazonBlockedPath.test(target.pathname) ||
           [401, 403, 408, 429, 503].includes(response.status) || response.status >= 500)
         throw new AmazonReadStop();
       const doc = new DOMParser().parseFromString(await response.text(), 'text/html');
       guard();
-      if (amazonRestricted(doc)) throw new AmazonReadStop();
+      if (amazonRestricted(doc)) {
+        if (needsVerification(doc)) throw new AmazonVerification();
+        throw new AmazonReadStop();
+      }
       if (!response.ok) throw new AmazonPageError('HTTP ' + Number(response.status));
       if (expectedOrder) {
         // Ignore unrelated order numbers in recommendations. Only compare the
@@ -463,7 +484,7 @@
       }
       return doc;
     } catch (error) {
-      if (error instanceof AmazonPageError) throw error;
+      if (error instanceof AmazonPageError || error instanceof AmazonReadStop) throw error;
       throw new AmazonReadStop(); // Network interruptions and error strings must not leak the URL.
     } finally {
       inFlight = null;
@@ -602,6 +623,22 @@
   const recentTracker = (url, order) =>
     sameOrderUrl(absoluteUrl(url), order, /^\/(?:gp\/)?progress-tracker\/package\/?$/);
 
+  // Item-based links precede shipment-based links. Neither identifies a carrier number.
+  function trackerGroup(url) {
+    const fields = new Map();
+    for (const [name, value] of url.searchParams) {
+      const key = name.toLowerCase();
+      if (!['shipmentid', 'packageindex', 'itemid', 'packageid', 'pkg'].includes(key)) continue;
+      if (!value.trim() || fields.has(key)) return null;
+      fields.set(key, value);
+    }
+    return JSON.stringify([...fields].sort());
+  }
+  function trackerOrderId(url) {
+    const order = url && [...url.searchParams].find(([name]) => /^orderid$/i.test(name))?.[1];
+    return order && orderIds(order)[0] === order && recentTracker(url.href, order) ? order : '';
+  }
+
   // Only the Amazon delivery group's own status can establish movement.
   // A tracking number, an arrival estimate and warehouse receipt are independent.
   function groupProgress(status) {
@@ -635,12 +672,60 @@
     }).join(' – ');
   }
 
-  function progressText(progress, labels, issue) {
-    const order = [labels.order, labels[progress.order]];
+  // Use only the current status, never the list of future milestone icons or the page body.
+  // Store a small vocabulary of evidence, not arbitrary event text, locations or links.
+  function trackerProgress(doc) {
+    const conflict = { conflict: true };
+    const field = doc.querySelector('.pt-delivery-card-trackingId');
+    const heading = field?.closest('.pt-delivery-card-wrapper') && field.previousElementSibling;
+    const carrier = heading?.tagName === 'H3' && text(heading.textContent).match(
+      /^(?:Shipped with|Delivery facilitated by) (USPS|UPS|FedEx|Amazon)$/i,
+    )?.[1] || '';
+    const groups = doc.querySelectorAll('.pt-status-statuses');
+    const main = doc.querySelectorAll('.pt-status-main-status');
+    const bars = doc.querySelectorAll('.pt-status-milestones');
+    if (groups.length > 1 || main.length > 1 || bars.length > 1) return conflict;
+    if (!main.length || !groups[0]?.contains(main[0])) return carrier ? { carrier } : null;
+    const state = text(main[0].textContent);
+    if (!/^(Ordered|Not yet shipped|Preparing for shipment|Shipped|On the way|In transit|Out for delivery|Delivered|Delayed|Running late)$/i.test(state))
+      return carrier ? { carrier } : null;
+    const { order, move } = groupProgress(state);
+    const stage = move || order;
+    const current = text(bars[0]?.getAttribute('aria-label'));
+    const match = current.match(/^Delivery status:\s*([^;]+);\s*Step ([1-9]) of ([1-9])\.?$/i);
+    let step = '';
+    if (match) {
+      const at = Number(match[2]), total = Number(match[3]);
+      if (match[1].trim().toLowerCase() !== state.toLowerCase() || at > total ||
+          (stage === 'delivered' && at !== total) || (stage === 'placed' && at !== 1) ||
+          (total === 4 && ((stage === 'shipped' && at !== 2) || (stage === 'out' && at !== 3)))) return conflict;
+      step = at + '/' + total;
+    } else if (/^Delivery status:/i.test(current)) return conflict;
+    const secondary = groups[0].querySelectorAll('.pt-status-secondary-status');
+    const departed = secondary.length === 1 && (stage === 'shipped' || stage === 'transit') &&
+      /^Package left the shipper facility\.?$/i.test(text(secondary[0].textContent));
+    return { stage, carrier, step, departed };
+  }
+
+  function progressText(progress, labels, issue, detail) {
+    const stage = detail?.stage;
+    const beforeShipping = ['placed', 'unshipped', 'preparing'].includes(stage);
+    const conflict = detail?.conflict || (stage && (
+      (progress.move && progress.move !== stage && progress.move !== 'late' && stage !== 'late') ||
+      (progress.order === 'shipped' && beforeShipping) ||
+      (['preparing', 'unshipped'].includes(progress.order) && !beforeShipping && stage !== 'late')));
+    const order = [labels.order, labels[conflict ? 'unconfirmed' : beforeShipping ? stage : progress.order]];
     if (progress.date) order.push([labels[progress.date], estimateText(progress.estimate, labels)].filter(Boolean).join(' '));
     const logistics = [labels.logistics, issue ? labels[issue] : labels.numbered];
-    if (progress.move) logistics.push(labels[progress.move]);
-    else if (!issue) logistics.push(labels.unchecked);
+    if (conflict) logistics.push(labels.conflict);
+    else {
+      if (detail?.carrier) logistics.push(detail.carrier);
+      if (stage && !beforeShipping) logistics.push(labels[stage]);
+      else if (progress.move) logistics.push(labels[progress.move]);
+      else if (!issue && !stage) logistics.push(labels.unchecked);
+      if (detail?.departed) logistics.push(labels.departed);
+      if (detail?.step) logistics.push(labels.step.replace('{step}', detail.step));
+    }
     return order.join(' · ') + '  |  ' + logistics.join(' · ');
   }
 
@@ -708,32 +793,79 @@
     const fields = doc.querySelectorAll('.pt-delivery-card-trackingId');
     if (fields.length > 1) return { issue: 'multiple' };
     const tracking = trackingFromDeliveryCard(doc);
-    if (!tracking) return { issue: fields.length ? 'invalid' : 'missing' };
+    if (!tracking && fields.length) return { issue: 'invalid' };
+    const mismatch = { issue: tracking ? 'mismatch' : 'missing' };
     const ids = [...packageOrderLinks(doc).keys()];
-    if (!ids.includes(order) || ids.some(id => !batch.has(id))) return { issue: 'mismatch' };
+    if (!ids.includes(order) || (batch && ids.some(id => !batch.has(id)))) return mismatch;
     for (const link of doc.querySelectorAll('a[href*="order-details"]')) {
       const target = absoluteUrl(link.href);
       const linked = orderIds(link.href + ' ' + link.innerText);
-      if (linked.length !== 1 || !ids.includes(linked[0]) || !sameOrderDetails(target, linked[0])) return { issue: 'mismatch' };
+      if (linked.length !== 1 || !ids.includes(linked[0]) || !sameOrderDetails(target, linked[0])) return mismatch;
     }
     const headings = doc.querySelectorAll('h1,h2,h3,h4,h5,.a-text-bold');
     for (const heading of headings) {
       const count = text(heading.textContent).match(/^(\d+)\s+orders?\s+in\s+this\s+package\b/i);
-      if (count && Number(count[1]) !== ids.length) return { issue: 'mismatch' };
+      if (count && Number(count[1]) !== ids.length) return mismatch;
     }
-    return { tracking };
+    const detail = trackerProgress(doc);
+    return tracking ? { tracking, detail } : { issue: 'missing', detail };
+  }
+
+  function currentTracking(labels, localHolds) {
+    if (amazonRestricted(document)) return needsVerification(document) ? labels.verification : labels.stopped;
+    const url = absoluteUrl(location.href);
+    const order = trackerOrderId(url);
+    if (!order || !trackerGroup(url)) return [labels.receipt, labels.mismatch].join('\n');
+    const { tracking, issue, detail } = checkedDelivery(document, order);
+    const promises = document.querySelectorAll('.pt-promise-main-slot');
+    const promise = promises.length === 1 && groupProgress(text(promises[0].textContent));
+    const progress = detail && promise?.date ? promise : { order: 'unconfirmed' };
+    const ids = tracking ? [order, ...[...packageOrderLinks(document).keys()].filter(id => id !== order)] : [order];
+    const orders = ids.map(id => '…' + id.slice(-7)).join(', ');
+    const lines = [labels.receipt, orders + ' · ' + progressText(progress, labels, issue, detail)];
+    if (tracking) {
+      const held = localHolds();
+      lines.push(tracking + ' · ' + labels.check + ' · ' +
+        (!held ? labels.unknown : held.has(tracking) ? labels.held : labels.pending));
+    }
+    return lines.join('\n');
   }
 
   // The result belongs to this tab and these visible order cards only.
   let dismissLatest = null, checkVisibleBatch = null;
+  function renderTrackingLines(element, value) {
+    element.textContent = '';
+    const parts = value.split(/(第 [1-9]\/[1-9] 步|Step [1-9]\/[1-9])/g);
+    for (const [i, part] of parts.entries()) {
+      if (i % 2 === 0) element.append(part);
+      else {
+        const span = document.createElement('span');
+        span.style.whiteSpace = 'nowrap';
+        span.textContent = part;
+        element.append(span);
+      }
+    }
+  }
+
   function watchBatch(clear) {
-    const title = amazonAccount(), path = location.pathname;
-    const fields = '.order-card .order-header, .order-card .yohtmlc-shipment-status-primaryText, ' +
+    const title = amazonAccount(), path = location.href, here = onTracker();
+    const fields = here ? '.pt-delivery-card-trackingId, .pt-status-statuses, .pt-status-milestones, ' +
+      '.pt-promise-main-slot, a[href*="order-details"]' : '.order-card .order-header, .order-card .yohtmlc-shipment-status-primaryText, ' +
       '.order-card .product-image__qty, .order-card .delivery-box';
     const nodes = [...document.querySelectorAll(fields)];
-    const snapshot = () => JSON.stringify(nodes.map(n => {
+    const snapshot = () => here ? JSON.stringify([
+      trackerProgress(document), trackingFromDeliveryCard(document),
+      [...document.querySelectorAll('a[href*="order-details"]')].map(link => {
+        const ids = orderIds(link.href + ' ' + link.innerText);
+        return [ids, ids.length === 1 && sameOrderDetails(absoluteUrl(link.href), ids[0])];
+      }),
+      groupProgress(text(document.querySelector('.pt-promise-main-slot')?.textContent)), amazonRestricted(document),
+    ]) : JSON.stringify(nodes.map(n => {
       if (n.matches('.order-header')) return orderIds(n.innerText);
-      if (n.matches('.delivery-box')) return null;
+      if (n.matches('.delivery-box')) return [...n.querySelectorAll('a[href]')].filter(isTrackingLink).map(a => {
+        const url = absoluteUrl(a.href), order = trackerOrderId(url);
+        return order && [order, trackerGroup(url)];
+      });
       if (n.matches('.product-image__qty')) return Number(n.innerText);
       return groupProgress(text(n.innerText));
     }));
@@ -746,21 +878,28 @@
     };
     checkVisibleBatch = () => {
       const current = document.querySelectorAll(fields);
-      const switched = path !== location.pathname || title !== amazonAccount();
+      const switched = path !== location.href || title !== amazonAccount();
       if (switched) trackingChecks.delete(document);
       if (switched || current.length !== nodes.length || nodes.some((n, i) => n !== current[i]) || before !== snapshot())
         dismissLatest();
     };
     const account = document.querySelector('#nav-link-accountList-nav-line-1,#nav-link-accountList .nav-line-1');
+    if (here) {
+      observer.observe(document.body, { subtree: true, childList: true, characterData: true,
+        attributes: true, attributeFilter: ['href', 'aria-label'] });
+      return;
+    }
     for (const node of [account, ...document.querySelectorAll('.order-card')].filter(Boolean)) {
-      observer.observe(node, { childList: true, characterData: true, subtree: true });
+      observer.observe(node, { childList: true, characterData: true, subtree: true,
+        attributes: true, attributeFilter: ['href'] });
       if (node.parentElement) observer.observe(node.parentElement, { childList: true });
     }
   }
 
   async function checkLatestTracking(labels, localHolds) {
+    if (onTracker()) return currentTracking(labels, localHolds);
     const rows = recentOrders(true);
-    if (amazonRestricted(document)) return labels.stopped;
+    if (amazonRestricted(document)) return needsVerification(document) ? labels.verification : labels.stopped;
     if (!rows) return labels.noLinks;
     const guardPage = amazonGuard(), expected = JSON.stringify(rows);
     const guard = () => {
@@ -772,9 +911,17 @@
       label: '…' + row.order.slice(-7) + ' / ' + (i + 1),
     })));
     const links = jobs.filter(job => job.url);
-    if (links.some(job => !recentTracker(job.url, job.order))) return labels.noLinks;
+    const seen = new Set();
+    for (const job of links) {
+      if (!recentTracker(job.url, job.order)) return labels.noLinks;
+      const group = trackerGroup(absoluteUrl(job.url));
+      const key = job.order + '/' + group;
+      if (!group || seen.has(key)) return labels.noLinks;
+      seen.add(key);
+    }
     const units = n => Number.isSafeInteger(n) && n > 0 ? n + labels.units : labels.unknownUnits;
-    const line = (job, issue) => job.label + ' · ' + units(job.units) + ' · ' + progressText(job.progress, labels, issue);
+    const line = (job, issue, detail) => job.label + ' · ' + units(job.units) + ' · ' +
+      progressText(job.progress, labels, issue, detail);
     if (!links.length) return [labels.noLinks, labels.receipt, ...jobs.map(job => line(job, 'noLink'))].join('\n');
     // Reordering unchanged groups must not cost another round of tracker reads.
     // Cache by the canonical order of links, never keep raw URLs as cache keys.
@@ -809,15 +956,20 @@
     // Re-read local holds even when the page results are reused.
     const held = localHolds();
     const numbers = new Map(), lines = [];
-    results.forEach(({ tracking, issue }, i) => {
-      if (issue) { lines.push(line(jobs[i], issue)); return; }
+    results.forEach(({ tracking, issue, detail }, i) => {
+      if (issue) { lines.push(line(jobs[i], issue, detail)); return; }
       if (!numbers.has(tracking)) numbers.set(tracking, []);
-      numbers.get(tracking).push(line(jobs[i]));
+      numbers.get(tracking).push({ job: jobs[i], detail });
     });
     const packages = [...numbers].map(([number, groups]) => {
       const state = !held ? labels.unknown : held.has(number) ? labels.held : labels.pending;
+      // One parcel can be linked from multiple orders. Do not report conflicting snapshots as facts.
+      const stages = unique(groups.map(({ job, detail }) => detail?.stage || job.progress.move));
+      const carriers = unique(groups.map(({ detail }) => detail?.carrier));
+      const conflict = stages.length > 1 || carriers.length > 1 || groups.some(({ detail }) => detail?.conflict);
+      const rows = groups.map(({ job, detail }) => line(job, null, conflict ? { conflict: true } : detail));
       return number + ' · ' + labels.check + ' · ' + state + (groups.length > 1 ? ' · ' + labels.merged : '') +
-        '\n' + groups.join('\n');
+        '\n' + rows.join('\n');
     });
     const tally = (name, group) => {
       const count = group.every(job => job.units) && group.reduce((sum, job) => sum + job.units, 0);
@@ -1890,7 +2042,7 @@
   }
 
   // Browser UI and userscript storage
-  const VERSION = '1.3.7';
+  const VERSION = '1.3.8';
   const legacyId = 'mod-local-reconciliation';
   if (document.querySelector('[data-mod-reconcile-version="' + VERSION + '"]')) return;
   const amazon = location.hostname === 'www.amazon.com';
@@ -2164,16 +2316,18 @@
         '请在本机工作台打开「按地址分流」核对。');
     });
     const inHistory = /\/(?:order-history|your-orders)(?:\/?$|\/orders(?:\/|$))/i.test(location.pathname);
-    if (inHistory) action('核对最新物流', async () => {
+    if (inHistory || onTracker()) action(onTracker() ? '核对本页物流' : '核对最新物流', async () => {
       const labels = {
         orders: ' 笔订单 · ', pages: ' 个物流页', ask: '只核对上述范围，不读取订单详情，不写入或提交。继续吗？',
         noLinks: '没有可安全读取的物流链接，请核对订单页。', noLink: '无物流链接',
+        verification: '已停止。请在 Amazon 完成人机验证，再核对本页物流。未自动重试。',
         stopped: '已停止。请检查登录、人机验证、访问限制或订单页面变化。未自动重试。',
         multiple: '多条物流字段，待复核', missing: '未显示物流号', invalid: '物流号格式待复核', mismatch: '关联待复核',
         held: '本地同号，已拦截', unknown: '本地记录不可用，暂停报单', pending: '待核对平台历史', merged: '同号合并',
         order: '订单', logistics: '物流', unconfirmed: '进度待核', placed: '已下单', preparing: '准备发货', unshipped: '待发货', shipped: '已发货',
         eta: '预计送达', unscheduled: '日期待定', late: '延误', transit: '运输中', out: '派送中', delivered: 'Amazon 显示送达',
         group: ' 组', units: ' 件', unknownUnits: '件数待核', waiting: '待核单号',
+        departed: '已离开发货方设施', step: '第 {step} 步', conflict: '进度冲突，待复核',
         numbered: '已出号', unchecked: '运输进度待核', receipt: '平台收货 · 待确认', check: '查重',
         notice: '订单尾号 / 配送组 · 平台收货以仓库回执为准。请在工作台核对 Buying Group 历史。', cached: ' · 复用本页结果',
       };
@@ -2185,10 +2339,12 @@
       say('正在核对最新物流…');
       try {
         const status = await checkLatestTracking(labels, () => heldTracking(load()));
-        say(status || previous);
-        if (status) watchBatch(() => { note.textContent = ''; });
-      } catch {
-        say(labels.stopped);
+        if (status) {
+          renderTrackingLines(note, status);
+          watchBatch(() => { note.textContent = ''; });
+        } else say(previous);
+      } catch (error) {
+        say(error instanceof AmazonVerification ? labels.verification : labels.stopped);
       } finally {
         stop.hidden = true;
       }
