@@ -664,6 +664,172 @@ for (const mod of [false, true]) {
     assert.deepEqual(page.writes, []);
   });
 
+  test(prefix + ' 配送标识缺失时隔离该组，其他组正常查号，不借用同单已发货件数', async () => {
+    const body = latestCard(1, [[4], [4], [4]]).replace('pkg=0', 'shipmentId=S1&amp;packageIndex=0')
+      .replace('pkg=1', 'ref_=navigation').replace('pkg=2', 'itemId=I3');
+    const response = (p, url) => ({ body: url.searchParams.has('itemId') ? tracker(1, 'Ordered', 1) : shippedTracker(1) });
+    const page = checkSetup(body);
+    page.response = response;
+    await page.check();
+    assert.match(page.result(), /已出号 1 组 · 4 件.*待核单号 2 组 · 8 件/);
+    assert.match(page.result(), /…0000001 \/ 2 · 4 件 .*关联待复核/);
+    assert.match(page.result(), /…0000001 \/ 3 · 4 件 .*第 1\/4 步/);
+    assert.equal(page.result().split(postNumber).length, 2);
+    await page.check();
+    assert.equal(page.log.length, 2);
+    assert.deepEqual(page.writes, []);
+    const regular = setupPrecheck(body);
+    regular.response = response;
+    await regular.read();
+    assert.equal(regular.log.filter(p => p === '/progress-tracker/package').length, 2);
+  });
+
+  test(prefix + ' 同组重复导航入口只读一次，其他组保留，异组入口不能混用', async () => {
+    const body = latestCard(1, [[4], [2]]).replace('pkg=0', 'shipmentId=S1&amp;packageIndex=0&amp;ref_=a')
+      .replace('Track package</a>', 'Track package</a><a href="/progress-tracker/package?orderId=' + order(1) +
+        '&amp;packageIndex=0&amp;shipmentId=S1&amp;ref_=b">Track package</a>');
+    const response = (p, url) => ({ body: url.searchParams.has('pkg') ? tracker(1, 'Ordered', 1) : shippedTracker(1) });
+    const regular = setupPrecheck(body);
+    regular.response = response;
+    await regular.read();
+    assert.equal(regular.log.filter(p => p === '/progress-tracker/package').length, 2);
+    const page = checkSetup(body);
+    page.response = response;
+    await page.check();
+    assert.match(page.result(), /已出号 1 组 · 4 件.*待核单号 1 组 · 2 件/);
+    assert.equal(page.log.length, 2);
+    for (const changed of [body.replace('shipmentId=S1&amp;ref_=b', 'shipmentId=S2'),
+      body.replace('packageIndex=0&amp;shipmentId=S1', 'packageIndex=0&amp;shipmentId=S1&amp;orderId=' + order(2))]) {
+      const bad = checkSetup(changed);
+      await bad.check();
+      assert.deepEqual(bad.log, []);
+    }
+    assert.deepEqual(page.writes, []);
+  });
+
+  function onPackage(body, query = 'orderId=' + order(1) + '&shipmentId=S1&packageIndex=0') {
+    const page = fixture(mod, body, 'https://www.amazon.com/progress-tracker/package?' + query);
+    const button = [...(mod ? page.shadow() : page.document).querySelectorAll('button')]
+      .find(b => b.textContent === '核对本页物流');
+    page.check = () => button.onclick({ isTrusted: true });
+    page.result = () => mod ? page.panel() : page.shadow().querySelector('[role=status]')?.textContent || '';
+    return page;
+  }
+
+  test(prefix + ' 配送标识不完整的本页不能仅凭订单号认领物流号', async () => {
+    for (const query of ['orderId=' + order(1) + '&ref_=navigation', 'shipmentId=S1', 'orderId=' + order(1) + '&itemId=']) {
+      const page = onPackage(shippedTracker(1), query);
+      await page.check();
+      assert.match(page.result(), /关联待复核/);
+      assert.doesNotMatch(page.result(), /94000|USPS|已发货/);
+      assert.deepEqual(page.log, []);
+      assert.deepEqual(page.writes, []);
+    }
+  });
+
+  test(prefix + ' 物流标题或步骤矛盾时保留查重，隐藏有冲突的进度，不认定收货', async () => {
+    for (const body of [shippedTracker(1).replace('Arriving Wednesday', 'Delivered Friday'),
+      tracker(1, 'Delivered', 4, postNumber).replace('Arriving Wednesday', 'Out for delivery'),
+      tracker(1, 'In transit', 4, postNumber), tracker(1, 'Not yet shipped', 4, postNumber),
+      tracker(1, 'Preparing for shipment', 4, postNumber)]) {
+      const page = onPackage(body);
+      const batch = checkSetup(latestCard(1, [[4]]));
+      batch.response = () => ({ body });
+      for (const testPage of [page, batch]) {
+        await testPage.check();
+        assert.match(testPage.result(), /进度冲突/);
+        assert.ok(testPage.result().includes(postNumber));
+        assert.match(testPage.result(), /查重/);
+        assert.match(testPage.result(), /平台收货 · 待确认/);
+        assert.doesNotMatch(testPage.result(), /Amazon 显示送达|已离开发货方设施|第 \d\/|已收货|已入库/);
+        assert.deepEqual(testPage.writes, []);
+      }
+      assert.deepEqual(page.log, []);
+    }
+    const delivered = onPackage(tracker(1, 'Delivered', 4, postNumber).replace('Arriving Wednesday', 'Delivered Friday'));
+    await delivered.check();
+    assert.match(delivered.result(), /Amazon 显示送达 · 第 4\/4 步/);
+    assert.match(delivered.result(), /平台收货 · 待确认/);
+  });
+
+  test(prefix + ' 本页合包订单数变动清除旧结果，重新核对需匹配完整订单集合', async () => {
+    const page = onPackage(shippedTracker(1));
+    await page.check();
+    assert.ok(page.result().includes(postNumber));
+    const heading = page.document.createElement('h2');
+    heading.textContent = '2 orders in this package';
+    page.document.body.append(heading);
+    page.listeners.get('focus')();
+    assert.equal(page.result(), '');
+    await page.check();
+    assert.match(page.result(), /关联待复核/);
+    assert.ok(!page.result().includes(postNumber));
+    heading.textContent = '1 order in this package';
+    page.listeners.get('focus')();
+    assert.equal(page.result(), '');
+    await page.check();
+    assert.ok(page.result().includes(postNumber));
+    assert.deepEqual(page.log, []);
+    assert.deepEqual(page.writes, []);
+  });
+
+  test(prefix + ' 多个无配送标识的入口不能挡住同单有明确标识的包裹', async () => {
+    const page = checkSetup(latestCard(1, [[4], [4], [4]]).replaceAll(/pkg=[12]/g, 'ref_=landing'));
+    page.response = () => ({ body: shippedTracker(1) });
+    await page.check();
+    assert.match(page.result(), /已出号 1 组 · 4 件.*待核单号 2 组 · 8 件/);
+    assert.equal(page.result().split('关联待复核').length - 1, 2);
+    assert.equal(page.log.length, 1);
+    assert.deepEqual(page.writes, []);
+  });
+
+  test(prefix + ' 常规采集遇到延迟加载的合包数变化，不复用原先的已确认结果', async () => {
+    const page = onPackage(delivery(1, details(1)));
+    page.response = () => ({ body: price });
+    await page.read();
+    assert.deepEqual(page.log, ['/gp/your-account/order-details']);
+    assert.deepEqual([...page.rows()], [number(1)]);
+    const heading = page.document.createElement('h2');
+    heading.textContent = '2 orders in this package';
+    page.document.body.append(heading);
+    const writes = page.writes.length;
+    await page.read();
+    assert.match(page.panel(), /待复核/);
+    assert.doesNotMatch(page.panel(), /已复用|复用本页/);
+    assert.equal(page.writes.length, writes);
+    assert.equal(page.log.length, 1);
+  });
+
+  test(prefix + ' 同一配送入口仅调整导航参数时复用，变更配送标识重新核对', async () => {
+    const page = checkSetup(latestCard(1, [[4]]).replace('pkg=0', 'shipmentId=S1&amp;packageIndex=0&amp;ref_=a'));
+    page.response = (p, url) => ({ body: url.searchParams.get('shipmentId') === 'S1' ? shippedTracker(1) : tracker(1, 'Ordered', 1) });
+    await page.check();
+    const a = page.document.querySelector('.delivery-box a');
+    a.href = a.href.replace('shipmentId=S1&packageIndex=0&ref_=a', 'ref_=b&packageIndex=0&shipmentId=S1');
+    assert.ok(a.href.includes('ref_=b'));
+    await page.check();
+    assert.equal(page.log.length, 1);
+    assert.ok(page.result().includes(postNumber));
+    a.href = a.href.replace('shipmentId=S1', 'shipmentId=S2');
+    await page.check();
+    assert.equal(page.log.length, 2);
+    assert.match(page.result(), /未显示物流号/);
+    assert.ok(!page.result().includes(postNumber));
+    assert.deepEqual(page.writes, []);
+  });
+
+  test(prefix + ' 同号合包中一张订单卡与详情进度冲突时整包待核，保留查重', async () => {
+    const body = latestCard(1, [[1]]).replace('Arriving Wednesday', 'Delivered Friday') + latestCard(2, [[2]]);
+    const page = checkSetup(body);
+    page.response = () => ({ body: shippedTracker(1) + details(2) });
+    await page.check();
+    assert.equal(page.result().split('进度冲突').length - 1, 2);
+    assert.match(page.result(), /查重.*同号合并/);
+    assert.equal(page.result().split(postNumber).length, 2);
+    assert.doesNotMatch(page.result(), /已离开|Amazon 显示送达/);
+    assert.deepEqual(page.writes, []);
+  });
+
   test(prefix + ' 物流详情同单不同导航参数不能把同一配送入口重复读两次', async () => {
     const body = latestCard(1, [[1], [2]]).replace('pkg=0', 'shipmentId=SHIP1&amp;packageIndex=2&amp;ref_=a')
       .replace('pkg=1', 'packageIndex=2&amp;shipmentId=SHIP1&amp;ref_=b');

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MOD 对账助手 · Amazon 多账号
 // @namespace    https://github.com/eldridgechen/amazonTrack/mod
-// @version      1.3.11
+// @version      1.3.12
 // @description  采集 Amazon 包裹，核对 MaxOutDeals 收货，支持本机按地址分流至 Buying Group
 // @match        https://www.amazon.com/your-orders/*
 // @match        https://www.amazon.com/gp/css/order-history*
@@ -113,10 +113,12 @@
         const fallbackOrder = ids.length === 1 ? ids[0] : '';
         const url = sameOrigin(link.href);
         if (!url) continue;
-        const target = packageTarget(absoluteUrl(url), fallbackOrder);
+        const parsed = absoluteUrl(url);
+        const target = packageTarget(parsed, fallbackOrder);
         if (target === null || (header && !target)) continue;
-        if (!seen.has(url)) seen.set(url, { url, fallbackOrder });
-        else if (seen.get(url).fallbackOrder !== fallbackOrder) seen.get(url).fallbackOrder = '';
+        const key = target ? target + '/' + trackerGroup(parsed) : url;
+        if (!seen.has(key)) seen.set(key, { url, fallbackOrder });
+        else if (seen.get(key).fallbackOrder !== fallbackOrder) seen.get(key).fallbackOrder = '';
       }
     }
     // All loaded links are processed serially by runExtraction. Do not truncate the list.
@@ -439,9 +441,11 @@
   }
 
   function amazonScope(links, source = '', extra = null) {
+    const orders = links[0]?.current ? packageOrderLinks(document) : null;
     return amazonDigest([
       source, amazonPageRevision, location.href, amazonAccount(), links, extra,
-      links[0]?.current ? [trackingFromDeliveryCard(document), [...packageOrderLinks(document)], packageItems(document)] : null,
+      orders ? [packageCountMatches(document, orders.size), trackingFromDeliveryCard(document),
+        [...orders], packageItems(document)] : null,
     ]);
   }
 
@@ -650,7 +654,8 @@
       if (!value.trim() || fields.has(key)) return null;
       fields.set(key, value);
     }
-    return JSON.stringify([...fields].sort());
+    // An order alone cannot identify one of its split shipments.
+    return fields.size ? JSON.stringify([...fields].sort()) : '';
   }
   function trackerOrderId(url) {
     const order = url && [...url.searchParams].find(([name]) => /^orderid$/i.test(name))?.[1];
@@ -690,6 +695,14 @@
     }).join(' – ');
   }
 
+  const beforeShipment = stage => ['placed', 'unshipped', 'preparing'].includes(stage);
+  function conflictingProgress(progress, stage) {
+    if (!stage || stage === 'late' || progress.move === 'late') return false;
+    return (progress.move && progress.move !== stage) ||
+      (progress.order === 'shipped' && beforeShipment(stage)) ||
+      (['preparing', 'unshipped'].includes(progress.order) && !beforeShipment(stage));
+  }
+
   // Use only the current status, never the list of future milestone icons or the page body.
   // Store a small vocabulary of evidence, not arbitrary event text, locations or links.
   function trackerProgress(doc) {
@@ -709,14 +722,18 @@
       return carrier ? { carrier } : null;
     const { order, move } = groupProgress(state);
     const stage = move || order;
+    const promises = doc.querySelectorAll('.pt-promise-main-slot');
+    // A promise can contradict a milestone but an ETA alone never proves progress.
+    if ([...promises].some(node => conflictingProgress(groupProgress(text(node.textContent)), stage))) return conflict;
     const current = text(bars[0]?.getAttribute('aria-label'));
     const match = current.match(/^Delivery status:\s*([^;]+);\s*Step ([1-9]) of ([1-9])\.?$/i);
     let step = '';
     if (match) {
       const at = Number(match[2]), total = Number(match[3]);
       if (match[1].trim().toLowerCase() !== state.toLowerCase() || at > total ||
-          (stage === 'delivered' && at !== total) || (stage === 'placed' && at !== 1) ||
-          (total === 4 && ((stage === 'shipped' && at !== 2) || (stage === 'out' && at !== 3)))) return conflict;
+          (stage === 'delivered' && at !== total) || (beforeShipment(stage) && at !== 1) ||
+          (total === 4 && ((stage === 'shipped' && at !== 2) || (stage === 'out' && at !== 3) ||
+            (stage === 'transit' && (at === 1 || at === total))))) return conflict;
       step = at + '/' + total;
     } else if (/^Delivery status:/i.test(current)) return conflict;
     const secondary = groups[0].querySelectorAll('.pt-status-secondary-status');
@@ -727,11 +744,8 @@
 
   function progressText(progress, labels, issue, detail) {
     const stage = detail?.stage;
-    const beforeShipping = ['placed', 'unshipped', 'preparing'].includes(stage);
-    const conflict = detail?.conflict || (stage && (
-      (progress.move && progress.move !== stage && progress.move !== 'late' && stage !== 'late') ||
-      (progress.order === 'shipped' && beforeShipping) ||
-      (['preparing', 'unshipped'].includes(progress.order) && !beforeShipping && stage !== 'late')));
+    const beforeShipping = beforeShipment(stage);
+    const conflict = detail?.conflict || conflictingProgress(progress, stage);
     const order = [labels.order, labels[conflict ? 'unconfirmed' : beforeShipping ? stage : progress.order]];
     if (progress.date) order.push([labels[progress.date], estimateText(progress.estimate, labels)].filter(Boolean).join(' '));
     const logistics = [labels.logistics, issue ? labels[issue] : labels.numbered];
@@ -771,10 +785,17 @@
         const shipped = /^(?:Shipped|In transit|Out for delivery|Delivered|On the way|Running late|Delayed)\b/i.test(status);
         if (!upcoming && !(forTracking && shipped)) continue;
         const tracks = [...box.querySelectorAll('a[href]')].filter(isTrackingLink);
-        const link = tracks.length === 1 ? sameOrigin(tracks[0].href) : '';
+        const link = tracks.length ? sameOrigin(tracks[0].href) : '';
         if (tracks.length) {
-          if (!link || seen.has(link) || orderIds(link).some(id => id !== order)) return null;
-          seen.add(link);
+          // The scoped check validates duplicates by group and can isolate unscoped links.
+          if (!link || (!forTracking && seen.has(link)) || orderIds(link).some(id => id !== order)) return null;
+          // Two controls in one box can point to the same package with different navigation tags.
+          if (tracks.length > 1) {
+            const group = trackerGroup(absoluteUrl(link));
+            if (!group || !tracks.every(a => recentTracker(a.href, order) && trackerGroup(absoluteUrl(a.href)) === group))
+              return null;
+          }
+          if (!forTracking) seen.add(link);
         }
         const fields = '.item-box, .yo-enhanced-item-carousel__card';
         const rows = [...box.querySelectorAll(fields)].filter(row => !row.querySelector(fields));
@@ -811,8 +832,7 @@
   // Legacy routes have no scoped ID. An invalid scoped ID must not fall back to them.
   function packageTarget(url, fallbackOrder) {
     if (!url || url.username || url.password) return null;
-    if (!/^\/(?:gp\/)?progress-tracker\/package\/?$/.test(url.pathname) ||
-        ![...url.searchParams.keys()].some(name => /^orderid$/i.test(name))) return '';
+    if (!/^\/(?:gp\/)?progress-tracker\/package\/?$/.test(url.pathname)) return '';
     const order = trackerOrderId(url);
     if (!order || (fallbackOrder && order !== fallbackOrder) || !trackerGroup(url)) return null;
     return order;
@@ -825,6 +845,14 @@
     // A missing detail link can only preserve the original order card as a clue.
     if (link.fallbackOrder && !doc.querySelector('a[href*="order-details"]')) return { issue: 'unverified' };
     return checkedDelivery(doc, order);
+  }
+
+  function packageCountMatches(doc, size) {
+    for (const heading of doc.querySelectorAll('h1,h2,h3,h4,h5,.a-text-bold')) {
+      const count = text(heading.textContent).match(/^(\d+)\s+orders?\s+in\s+this\s+package\b/i);
+      if (count && Number(count[1]) !== size) return false;
+    }
+    return true;
   }
 
   function checkedDelivery(doc, order, batch) {
@@ -840,11 +868,7 @@
       const linked = orderIds(link.href + ' ' + link.innerText);
       if (linked.length !== 1 || !ids.includes(linked[0]) || !sameOrderDetails(target, linked[0])) return mismatch;
     }
-    const headings = doc.querySelectorAll('h1,h2,h3,h4,h5,.a-text-bold');
-    for (const heading of headings) {
-      const count = text(heading.textContent).match(/^(\d+)\s+orders?\s+in\s+this\s+package\b/i);
-      if (count && Number(count[1]) !== ids.length) return mismatch;
-    }
+    if (!packageCountMatches(doc, ids.length)) return mismatch;
     const detail = trackerProgress(doc);
     return tracking ? { tracking, detail } : { issue: 'missing', detail };
   }
@@ -899,6 +923,7 @@
     const nodes = [...document.querySelectorAll(fields)];
     const snapshot = () => here ? JSON.stringify([
       trackerProgress(document), trackingFromDeliveryCard(document),
+      packageCountMatches(document, packageOrderLinks(document).size),
       [...document.querySelectorAll('a[href*="order-details"]')].map(link => {
         const ids = orderIds(link.href + ' ' + link.innerText);
         return [ids, ids.length === 1 && sameOrderDetails(absoluteUrl(link.href), ids[0])];
@@ -954,23 +979,33 @@
       order: row.order, url: group.trackingUrl, progress: group.progress, units: group.units,
       label: '…' + row.order.slice(-7) + ' / ' + (i + 1),
     })));
-    const links = jobs.filter(job => job.url);
     const seen = new Set();
-    for (const job of links) {
+    for (const job of jobs) {
+      if (!job.url) { job.issue = 'noLink'; continue; }
       if (!recentTracker(job.url, job.order)) return labels.noLinks;
       const group = trackerGroup(absoluteUrl(job.url));
+      if (group === '') { job.issue = 'mismatch'; continue; }
       const key = job.order + '/' + group;
       if (!group || seen.has(key)) return labels.noLinks;
       seen.add(key);
     }
+    const links = jobs.filter(job => !job.issue);
     const units = n => Number.isSafeInteger(n) && n > 0 ? n + labels.units : labels.unknownUnits;
     const line = (job, issue, detail) => job.label + ' · ' + units(job.units) + ' · ' +
       progressText(job.progress, labels, issue, detail);
-    if (!links.length) return [labels.noLinks, labels.receipt, ...jobs.map(job => line(job, 'noLink'))].join('\n');
+    if (!links.length) return [labels.noLinks, labels.receipt, ...jobs.map(job => line(job, job.issue))].join('\n');
     // Reordering unchanged groups must not cost another round of tracker reads.
     // Cache by the canonical order of links, never keep raw URLs as cache keys.
-    const sorted = jobs.map((job, index) => ({ index, key: JSON.stringify([job.order, job.url, job.progress]) }))
-      .sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+    const sorted = jobs.map((job, index) => {
+      const url = job.url && absoluteUrl(job.url);
+      if (url) {
+        // Ignore only navigation tags. Keep unknown parameters and guard the original URL in flight.
+        url.searchParams.delete('ref');
+        url.searchParams.delete('ref_');
+        url.searchParams.sort();
+      }
+      return { index, key: JSON.stringify([job.order, url?.href, job.progress]) };
+    }).sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
     const scope = await amazonScope([], 'latest-tracking', [rows[0].date, sorted.map(entry => entry.key)]);
     guard();
     const cached = trackingChecks.get(document);
@@ -987,7 +1022,7 @@
       results = [];
       const batch = new Set(rows.map(row => row.order));
       for (const job of jobs) {
-        if (!job.url) { results.push({ issue: 'noLink' }); continue; }
+        if (job.issue) { results.push({ issue: job.issue }); continue; }
         const doc = await fetchDocument(job.url, guard, undefined, undefined, job.order);
         results.push(checkedDelivery(doc, job.order, batch));
       }
@@ -1010,7 +1045,8 @@
       // One parcel can be linked from multiple orders. Do not report conflicting snapshots as facts.
       const stages = unique(groups.map(({ job, detail }) => detail?.stage || job.progress.move));
       const carriers = unique(groups.map(({ detail }) => detail?.carrier));
-      const conflict = stages.length > 1 || carriers.length > 1 || groups.some(({ detail }) => detail?.conflict);
+      const conflict = stages.length > 1 || carriers.length > 1 || groups.some(({ job, detail }) =>
+        detail?.conflict || conflictingProgress(job.progress, detail?.stage));
       const rows = groups.map(({ job, detail }) => line(job, null, conflict ? { conflict: true } : detail));
       return number + ' · ' + labels.check + ' · ' + state + (groups.length > 1 ? ' · ' + labels.merged : '') +
         '\n' + rows.join('\n');
@@ -2088,7 +2124,7 @@
   }
 
   // Browser UI and userscript storage
-  const VERSION = '1.3.11';
+  const VERSION = '1.3.12';
   const legacyId = 'mod-local-reconciliation';
   if (document.querySelector('[data-mod-reconcile-version="' + VERSION + '"]')) return;
   const amazon = location.hostname === 'www.amazon.com';
