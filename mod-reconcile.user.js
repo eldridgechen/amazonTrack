@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         MOD 对账助手 · Amazon 多账号
 // @namespace    https://github.com/eldridgechen/amazonTrack/mod
-// @version      1.3.1
-// @description  独立采集 Amazon 包裹，离线合并隔离浏览器数据，核对 MaxOutDeals 收货
+// @version      1.3.2
+// @description  采集 Amazon 包裹，核对 MaxOutDeals 收货，支持本机按地址分流至 Buying Group
 // @match        https://www.amazon.com/your-orders/*
 // @match        https://www.amazon.com/gp/css/order-history*
 // @match        https://www.amazon.com/gp/your-account/order-history*
@@ -422,7 +422,7 @@
     };
   }
 
-  async function fetchDocument(url, guard = () => {}, started) {
+  async function fetchDocument(url, guard = () => {}, started, expectedOrder) {
     guard();
     try {
       const wait = Math.min(amazonInterval, nextAmazonRequest - Date.now());
@@ -442,6 +442,15 @@
       guard();
       if (amazonRestricted(doc)) throw new AmazonReadStop();
       if (!response.ok) throw new AmazonPageError('HTTP ' + Number(response.status));
+      if (expectedOrder) {
+        // Ignore unrelated order numbers in recommendations. Only compare the
+        // detail route and the order's dedicated heading with the requested ID.
+        const finalIds = orderIds(target.href);
+        const headings = [...doc.querySelectorAll('#orderDetails .order-id, #orderId, [data-testid="order-id"], .order-date-invoice-item .order-id')];
+        if (!target.pathname.includes('order-details') || finalIds.some(id => id !== expectedOrder) ||
+            headings.some(el => orderIds(el.textContent).some(id => id !== expectedOrder)))
+          throw new AmazonPageError('订单详情不一致，请复核');
+      }
       return doc;
     } catch (error) {
       if (error instanceof AmazonPageError) throw error;
@@ -458,7 +467,7 @@
     for (const [id, url] of packageOrderLinks(doc)) {
       try {
         if (!orderCache.has(id)) {
-          const orderDoc = await fetchDocument(url, guard);
+          const orderDoc = await fetchDocument(url, guard, undefined, id);
           const parsed = orderItems(orderDoc, id);
           const productImageLinks = [...orderDoc.querySelectorAll(PRODUCT_LINK)].filter((a) =>
             a.querySelector('img'),
@@ -519,7 +528,7 @@
       ? s
       : '';
   }
-  function shippingAddress(root) {
+  function shippingAddress(root, invalid = '') {
     if (!root) return '';
     const blocks = [
       ...root.querySelectorAll(
@@ -556,18 +565,28 @@
               .filter((line, i, lines) => i >= lines.findIndex((x) => /^\d+\s/.test(x)))
               .join(' ');
         const key = addressKey(raw);
-        if (!key) return '';
+        if (!key) return invalid;
         addresses.push(key);
       }
     }
-    return unique(addresses).length === 1 ? addresses[0] : '';
+    if (!addresses.length) return '';
+    return unique(addresses).length === 1 ? addresses[0] : invalid;
   }
   function packageAddress(doc, ids, cache) {
-    const direct = shippingAddress(doc);
+    // A tracking-page address is a cross-check, never a substitute for missing order evidence.
     const orders = ids.map((id) => cache.get(id)?.destination);
-    if (orders.some((a) => a && direct && a !== direct)) return '';
-    if (ids.length > 1 && (!orders.every(Boolean) || unique(orders).length !== 1)) return '';
-    return direct || orders[0] || '';
+    if (!orders.every(Boolean) || unique(orders).length !== 1) return '';
+    // A partially loaded package list must not make one known order appear complete.
+    const counts = [...doc.querySelectorAll('h1,h2,h3,h4,h5,.a-text-bold')].map(el =>
+      text(el.textContent).match(/^(\d+)\s+orders?\s+in\s+this\s+package\b/i)?.[1]).filter(Boolean);
+    if (counts.some(n => Number(n) !== ids.length)) return '';
+    for (const link of doc.querySelectorAll('a[href*="order-details"]')) {
+      const linked = orderIds([link.href, link.innerText].join(' '));
+      if (linked.length !== 1 || !ids.includes(linked[0])) return '';
+    }
+    const direct = shippingAddress(doc, null);
+    if (direct === null || (direct && direct !== orders[0])) return '';
+    return orders[0];
   }
   function mergeAddress(a, b) {
     if (a && b && a !== b) fail('同一记录收货地址冲突，原数据保留，请核实地址');
@@ -665,12 +684,16 @@
           fail(p.source + ' · ' + p.tracking + ' 明细冲突，保留原数据。请核实后再导入');
         continue;
       }
+      const uncovered = q && (
+        (!q.destination && q.orders.some(id => !p.orders.includes(id))) ||
+        (!p.destination && p.orders.some(id => !q.orders.includes(id)))
+      );
       index.set(
         keyOf(p),
         q
           ? {
               ...q,
-              destination: mergeAddress(q.destination, p.destination),
+              destination: uncovered ? '' : mergeAddress(q.destination, p.destination),
               orders: unique([...q.orders, ...p.orders]),
               review: q.review && p.review,
             }
@@ -1580,7 +1603,7 @@
   panel.hidden = true;
   const header = el(panel, 'header');
   el(header, 'strong', amazon ? 'Amazon · 包裹采集' : 'MaxOutDeals · 收货对账');
-  el(header, 'small', '本地数据 · v1.3.1');
+  el(header, 'small', '本地数据 · v1.3.2');
   el(header, 'button', '关闭').onclick = () => {
     if (modRead) stopModRead('已关闭面板，中止读取');
     if (amazon && busy) stopAmazon();
@@ -1653,7 +1676,7 @@
       amazonPageRevision++;
     });
     hint.textContent =
-      '仅采集当前页。同一来源和页面在 2 分钟内复用成功结果，重新读取可更新。每个隔离浏览器使用唯一且固定的别名。导出文件含订单明细及标准化收货地址，请私下保管。';
+      '仅采集当前页。同一来源和页面在 2 分钟内复用成功结果，重新读取可更新。每个隔离浏览器使用唯一且固定的别名。「导出此来源」可直接用于本机工作台的 Buying Group 地址分流，无需再读 Amazon。文件含订单和收货地址，请私下保管。';
     // Only a summary and digests live here. Reuse the existing ledger without
     // keeping a second copy of destinations or writing a new collection time.
     const savedScope = (source, db) => amazonDigest([
@@ -1714,7 +1737,9 @@
       if ((!packs.length && !pending.length) || source !== GM_getValue('mod-source', ''))
         fail('请先采集该来源');
       download('Amazon-' + source + '-' + Date.now(), { format: 'mod-amazon-2', source, packs, pending });
-      say('已生成 ' + packs.length + ' 个包裹，无物流原始记录 ' + pendingCount(pending));
+      const addressed = packs.filter(p => p.destination).length;
+      say('已生成 ' + packs.length + ' 个包裹，无物流原始记录 ' + pendingCount(pending) +
+        '。其中 ' + addressed + ' 个有收货地址。请在本机工作台打开「按地址分流」核对。');
     });
   } else {
     hint.textContent =

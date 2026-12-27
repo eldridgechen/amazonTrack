@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Amazon 物流号与包裹商品金额助手
 // @namespace    https://github.com/eldridgechen/amazonTrack
-// @version      1.2.10
-// @description  从 Amazon 物流详情页精确读取运单号，提供本地复核、导出与报单状态工作台。
+// @version      1.2.11
+// @description  从 Amazon 物流详情页精确读取运单号，提供本地复核、导出及 Buying Group 地址分流。
 // @match        https://www.amazon.com/your-orders/*
 // @match        https://www.amazon.com/gp/css/order-history*
 // @match        https://www.amazon.com/gp/your-account/order-history*
@@ -19,7 +19,7 @@
   const BUTTON_ID = 'amazon-tracking-assistant-button';
   const PANEL_ID = 'amazon-tracking-assistant-panel';
   const STORAGE_KEY = 'amazon-tracking-assistant-submissions-v1';
-  const SCRIPT_VERSION = '1.2.10';
+  const SCRIPT_VERSION = '1.2.11';
   const ORDER_RE = /\b\d{3}-\d{7}-\d{7}\b/g;
 
   const text = value => String(value || '').replace(/\s+/g, ' ').trim();
@@ -40,6 +40,8 @@
       warning: 'Tracking numbers come only from .pt-delivery-card-trackingId. Review means fallback order association. Submitted (local) is not a platform receipt.',
       amountHelp: 'Package item total = confirmed item unit prices × package quantities (USD); excludes tax, shipping and order-level adjustments. Missing prices or ambiguous matches remain unidentified.',
       groupingHelp: 'Items are grouped by model, ignoring recognized colors and storage sizes. Expand to review original names and quantities. Unknown models keep their original names.',
+      routing: 'Route by address · JSON', routingAlias: 'Export {count} selected packages with shipping addresses and order details for local routing. Keep this file private. Enter the same browser alias used for imports.',
+      routingInvalid: 'Use 1–32 letters, digits, periods, underscores or hyphens.', routingEmpty: 'Select a package first.',
       filter: 'Filter tracking, order or item', copyNumbers: 'Copy tracking numbers', copyTable: 'Copy TSV', csv: 'Export CSV', diagnostic: 'Copy diagnostics',
       tracking: 'Tracking number', orders: 'Linked orders', items: 'Associated items', amount: 'Package item total (USD)', orderState: 'Order association', submission: 'Submission status',
       confirmed: 'Confirmed', review: 'Needs review', unknown: 'Unidentified', notFound: 'Not found',
@@ -61,6 +63,8 @@
       warning: '仅从 .pt-delivery-card-trackingId 读取单号。“待复核”表示订单卡回退关联；“已报单（本地）”不是平台成功回执。',
       amountHelp: '运单商品总额＝已确认商品单价 × 本包裹数量（USD）；不含税费、运费及订单级调整。缺价或匹配不唯一时显示待识别。',
       groupingHelp: '物品按型号合并，忽略已识别的颜色和容量；展开可复核原始名称及数量。无法识别型号时保留原名。',
+      routing: '按地址分流 · JSON', routingAlias: '将选中的 {count} 个包裹交给本机工作台核对 Buying Group 等平台。文件含收货地址和订单明细，请私下保管。输入与导入时相同的浏览器来源别名。',
+      routingInvalid: '别名限 1–32 位文字、数字、点、下划线或短横线。', routingEmpty: '请先勾选包裹。',
       filter: '筛选物流号、订单号或物品', copyNumbers: '复制单号', copyTable: '复制 TSV', csv: '导出 CSV', diagnostic: '复制诊断报告',
       tracking: '物流号', orders: '关联订单', items: '关联物品', amount: '运单商品总额（USD）', orderState: '订单关联', submission: '报单状态',
       confirmed: '已确认', review: '待复核', unknown: '待识别', notFound: '未找到',
@@ -82,6 +86,8 @@
       warning: '僅從 .pt-delivery-card-trackingId 讀取單號。「待複核」表示訂單卡回退關聯；「已報單（本機）」不是平台成功回執。',
       amountHelp: '運單商品總額＝已確認商品單價 × 本包裹數量（USD）；不含稅費、運費及訂單級調整。缺價或配對不唯一時顯示待識別。',
       groupingHelp: '物品按型號合併，忽略已識別的顏色和容量；展開可複核原始名稱及數量。無法識別型號時保留原名。',
+      routing: '按地址分流 · JSON', routingAlias: '將選取的 {count} 個包裹交給本機工作台核對 Buying Group 等平台。檔案含收貨地址和訂單明細，請妥善保管。輸入與匯入時相同的瀏覽器來源別名。',
+      routingInvalid: '別名限 1–32 位文字、數字、點、底線或短橫線。', routingEmpty: '請先勾選包裹。',
       filter: '篩選物流號、訂單號或物品', copyNumbers: '複製單號', copyTable: '複製 TSV', csv: '匯出 CSV', diagnostic: '複製診斷報告',
       tracking: '物流號', orders: '關聯訂單', items: '關聯物品', amount: '運單商品總額（USD）', orderState: '訂單關聯', submission: '報單狀態',
       confirmed: '已確認', review: '待複核', unknown: '待識別', notFound: '未找到',
@@ -503,7 +509,7 @@
   function amazonScope(links, source = '', extra = null) {
     return amazonDigest([
       source, amazonPageRevision, location.href, amazonAccount(), links, extra,
-      links[0]?.current ? [trackingFromDeliveryCard(document), [...packageOrderLinks(document)], packageItems(document)] : null,
+      links[0]?.current ? [trackingFromDeliveryCard(document), [...packageOrderLinks(document)], packageItems(document), shippingAddress(document)] : null,
     ]);
   }
 
@@ -524,7 +530,7 @@
     };
   }
 
-  async function fetchDocument(url, guard = () => {}, started) {
+  async function fetchDocument(url, guard = () => {}, started, expectedOrder) {
     guard();
     try {
       const wait = Math.min(amazonInterval, nextAmazonRequest - Date.now());
@@ -544,6 +550,15 @@
       guard();
       if (amazonRestricted(doc)) throw new AmazonReadStop();
       if (!response.ok) throw new AmazonPageError('HTTP ' + Number(response.status));
+      if (expectedOrder) {
+        // Ignore unrelated order numbers in recommendations. Only compare the
+        // detail route and the order's dedicated heading with the requested ID.
+        const finalIds = orderIds(target.href);
+        const headings = [...doc.querySelectorAll('#orderDetails .order-id, #orderId, [data-testid="order-id"], .order-date-invoice-item .order-id')];
+        if (!target.pathname.includes('order-details') || finalIds.some(id => id !== expectedOrder) ||
+            headings.some(el => orderIds(el.textContent).some(id => id !== expectedOrder)))
+          throw new AmazonPageError('订单详情不一致，请复核');
+      }
       return doc;
     } catch (error) {
       if (error instanceof AmazonPageError) throw error;
@@ -552,6 +567,87 @@
       inFlight = null;
     }
   }
+  // Only compare complete US ship-to fields. Never search the order body for a ZIP or recipient.
+  function addressKey(value) {
+    const s = text(value)
+      .toUpperCase()
+      .replace(/[.,]/g, '')
+      .replace(/\s+(?:UNITED STATES(?: OF AMERICA)?|USA|US)$/, '')
+      .replace(/(\d{5})-\d{4}$/, '$1')
+      .replace(/\bDELAWARE (?=\d{5}$)/, 'DE ')
+      .replace(/\bROAD\b/g, 'RD')
+      .replace(/\bCIRCLE\b/g, 'CIR')
+      .replace(/\bSTREET\b/g, 'ST')
+      .replace(/\bAVENUE\b/g, 'AVE')
+      .replace(/\b(?:APT|SUITE|STE|UNIT)\b\s*#?\s*|#\s*/g, 'UNIT ')
+      .replace(/\bUNIT ([A-Z])[- ](\d+)\b/g, 'UNIT $1$2');
+    return /^\d+[A-Z]? [A-Z0-9 '-]+ [A-Z][A-Z '-]* [A-Z]{2} \d{5}$/.test(s) &&
+      s.length <= 180 &&
+      !/\d{5} .*\d{5}$/.test(s.slice(s.indexOf(' ')))
+      ? s
+      : '';
+  }
+  function shippingAddress(root, invalid = '') {
+    if (!root) return '';
+    const blocks = [
+      ...root.querySelectorAll(
+        '#shippingAddress, #shipping-address, .shipping-address, .ship-to-address, .yohtmlc-recipient, .pt-delivery-card-address, [data-testid="shipping-address"], [data-component="shippingAddress"]',
+      ),
+    ];
+    for (const heading of root.querySelectorAll('h4,h5,h3,.a-text-bold')) {
+      if (
+        !/^(?:Ship to|Shipping address|Delivery address|收货地址|配送地址)[:：]?$/i.test(
+          text(heading.textContent),
+        )
+      )
+        continue;
+      const section = heading.parentElement;
+      if (section?.querySelectorAll('.displayAddressUL').length === 1) blocks.push(section);
+    }
+    const addresses = [];
+    for (const block of unique(blocks).filter(
+      (b) => !blocks.some((other) => other !== b && other.contains(b)),
+    )) {
+      const lists = [...block.querySelectorAll('.displayAddressUL')];
+      for (const row of lists.length ? lists : [block]) {
+        const fields = [
+          ...row.querySelectorAll(
+            '.displayAddressAddressLine1,.displayAddressAddressLine2,.displayAddressCityStateOrRegionPostalCode,.displayAddressCountryName',
+          ),
+        ];
+        const raw = fields.length
+          ? fields.map((f) => text(f.textContent)).join(' ')
+          : row.innerText
+              ?.split(/\n/)
+              .map(text)
+              .filter(Boolean)
+              .filter((line, i, lines) => i >= lines.findIndex((x) => /^\d+\s/.test(x)))
+              .join(' ');
+        const key = addressKey(raw);
+        if (!key) return invalid;
+        addresses.push(key);
+      }
+    }
+    if (!addresses.length) return '';
+    return unique(addresses).length === 1 ? addresses[0] : invalid;
+  }
+  function packageAddress(doc, ids, cache) {
+    // A tracking-page address is a cross-check, never a substitute for missing order evidence.
+    const orders = ids.map((id) => cache.get(id)?.destination);
+    if (!orders.every(Boolean) || unique(orders).length !== 1) return '';
+    // A partially loaded package list must not make one known order appear complete.
+    const counts = [...doc.querySelectorAll('h1,h2,h3,h4,h5,.a-text-bold')].map(el =>
+      text(el.textContent).match(/^(\d+)\s+orders?\s+in\s+this\s+package\b/i)?.[1]).filter(Boolean);
+    if (counts.some(n => Number(n) !== ids.length)) return '';
+    for (const link of doc.querySelectorAll('a[href*="order-details"]')) {
+      const linked = orderIds([link.href, link.innerText].join(' '));
+      if (linked.length !== 1 || !ids.includes(linked[0])) return '';
+    }
+    const direct = shippingAddress(doc, null);
+    if (direct === null || (direct && direct !== orders[0])) return '';
+    return orders[0];
+  }
+
   async function resolveAmount(doc, orderCache = new Map(), guard) {
     const packages = packageItems(doc), products = [];
     const orderDiagnostics = [];
@@ -559,10 +655,10 @@
     for (const [id, url] of packageOrderLinks(doc)) {
       try {
         if (!orderCache.has(id)) {
-          const orderDoc = await fetchDocument(url, guard);
+          const orderDoc = await fetchDocument(url, guard, undefined, id);
           const parsed = orderItems(orderDoc, id);
           const productImageLinks = [...orderDoc.querySelectorAll(PRODUCT_LINK)].filter(a => a.querySelector('img')).length;
-          orderCache.set(id, { parsed, productImageLinks });
+          orderCache.set(id, { parsed, productImageLinks, destination: shippingAddress(orderDoc) });
         }
         if (orderCache.get(id).failure) throw orderCache.get(id).failure;
         const { parsed, productImageLinks } = orderCache.get(id);
@@ -591,6 +687,7 @@
     return { ...old, items, orders: unique([...old.orders, ...row.orders]),
       orderConfidence: old.orderConfidence === '待复核' || row.orderConfidence === '待复核' ? '待复核' : '已确认',
       state: agrees ? old.state : '待识别', amount: agrees ? old.amount : null,
+      destination: old.destination && old.destination === row.destination ? old.destination : '',
       itemConflict: old.itemConflict || !agrees };
   }
 
@@ -622,6 +719,39 @@
     const url = URL.createObjectURL(new Blob([csvContent(rows)], { type: 'text/csv;charset=utf-8' }));
     const link = document.createElement('a'); link.href = url;
     link.download = `amazon-tracking-${new Date().toISOString().slice(0, 10)}.csv`; link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  // Reuse the reconciliation script's existing interchange format. Keep the regular
+  // table, CSV, diagnostics and local reporting state free of shipping addresses.
+  function routingExport(rows, source) {
+    if (!rows.length) throw new Error(t('routingEmpty'));
+    if (!/^[\p{L}\p{N}_.-]{1,32}$/u.test(source)) throw new Error(t('routingInvalid'));
+    const packs = rows.map(row => {
+      const items = (row.items || []).map(item => ({
+        asin: item.asin || '', name: item.name || '', quantity: item.quantity ?? null, price: item.price ?? null
+      }));
+      const review = !items.length || row.orderConfidence !== '已确认' || row.state !== '已确认' ||
+        !!row.itemConflict || row.submissionState === 'submitted';
+      // Keep unresolved tracking numbers visible for review without inventing a unit.
+      if (!items.length) items.push({ asin: '', name: '', quantity: null, price: null });
+      return { source, tracking: row.tracking, orders: row.orders, destination: row.destination || '',
+        amount: row.amount ?? null, review, items };
+    });
+    return { format: 'mod-amazon-2', source, packs, pending: [] };
+  }
+  function downloadRouting(rows) {
+    if (!rows.length) return window.alert(t('routingEmpty'));
+    const input = window.prompt(t('routingAlias', { count: rows.length }));
+    if (input == null) return;
+    let payload;
+    try { payload = routingExport(rows, input.trim()); }
+    catch (error) { return window.alert(error.message); }
+    const url = URL.createObjectURL(new Blob([JSON.stringify(payload)], { type: 'application/json' }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'Amazon-Routing-' + Date.now() + '.json';
+    link.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
@@ -675,7 +805,8 @@
             if (item.failed) errors.push(item.reason || t('failed'));
           }
           byTracking.set(tracking, mergePackageRow(byTracking.get(tracking), {
-            tracking, orders: orderResult.ids, orderConfidence: orderResult.confidence, ...value
+            tracking, orders: orderResult.ids, orderConfidence: orderResult.confidence,
+            destination: packageAddress(doc, orderResult.ids, orderCache), ...value
           }));
         } catch (error) {
           if (error instanceof AmazonReadStop) throw error;
@@ -763,6 +894,10 @@
       const copyNumbers = make('button', t('copyNumbers')); copyNumbers.onclick = () => copy(selectedRows().map(row => row.tracking).join('\n'));
       const copyTable = make('button', t('copyTable')); copyTable.onclick = () => copy(tsvContent(selectedRows()));
       const exportCsv = make('button', t('csv')); exportCsv.onclick = () => downloadCsv(selectedRows());
+      const routing = make('button', t('routing'));
+      routing.onclick = event => {
+        if (event.isTrusted) downloadRouting(selectedRows());
+      };
       const diagnostic = make('button', t('diagnostic'));
       diagnostic.onclick = () => copy([
         `Amazon Tracking Assistant ${SCRIPT_VERSION}`,
@@ -772,7 +907,7 @@
         `${t('diagMissing')}: ${summary.missingTrackingField}`, `${t('diagErrors')}: ${summary.errors.length}`, t('diagPolicy'),
         'Item structure (no names, URLs, order IDs or tracking numbers):', JSON.stringify(summary.diagnostics)
       ].join('\n'));
-      controls.append(filter, copyNumbers, copyTable, exportCsv, diagnostic); panel.append(controls);
+      controls.append(filter, copyNumbers, copyTable, exportCsv, routing, diagnostic); panel.append(controls);
       const table = make('table'); Object.assign(table.style, { width: '100%', minWidth: '980px', borderCollapse: 'collapse', textAlign: 'left' });
       const head = make('thead'), headRow = make('tr'), all = make('input'); all.type = 'checkbox'; all.setAttribute('aria-label', t('selectAll'));
       all.checked = visible.length > 0 && visible.every(row => selected.has(row.tracking));

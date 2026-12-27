@@ -83,6 +83,20 @@ function fixture(mod, body, url = history, language = 'zh-CN') {
 for (const mod of [false, true]) {
   const prefix = mod ? 'MOD' : 'Amazon';
 
+  test(prefix + ' 分流禁止使用跳转到其他订单的商品与地址', async () => {
+    for (const reply of [
+      { url: new URL('/gp/your-account/order-details?orderID=' + order(2), history).href, body: price },
+      { body: '<div id="orderId">' + order(2) + '</div>' + price },
+    ]) {
+      const page = fixture(mod, cards(1));
+      page.response = path => path.includes('order-details') ? reply : { body: delivery(1, details(1)) };
+      await page.read();
+      assert.equal(page.log.length, 2);
+      if (mod) assert.deepEqual(page.rows(), []);
+      else assert.doesNotMatch(page.panel(), /\$32\.00/);
+    }
+  });
+
   test(prefix + ' L08 物流和订单详情共用请求间隔，耗时超过一秒后可直接继续', async () => {
     const page = fixture(mod, cards(3));
     page.response = path => {

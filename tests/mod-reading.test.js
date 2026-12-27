@@ -335,7 +335,8 @@ function panel() {
 test('L04/L05 真实面板复用、单次重读、中止与关闭保护，切换筛选使复用失效', async () => {
   const { f, root, button, press, document } = panel();
   await press('MOD 对账');
-  assert.match(root.querySelector('header').textContent, /v1\.3\.1/);
+  const version = source.match(/@version\s+(\d+\.\d+\.\d+)/)[1];
+  assert.ok(root.querySelector('header small').textContent.endsWith('v' + version));
   assert.deepEqual(f.clicks, []);
   await press('同步报单');
   await press('同步报单');
