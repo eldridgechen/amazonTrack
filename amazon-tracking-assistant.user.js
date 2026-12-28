@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Amazon 物流号与包裹商品金额助手
 // @namespace    https://github.com/eldridgechen/amazonTrack
-// @version      1.2.20
+// @version      1.2.21
 // @description  从 Amazon 物流详情页精确读取运单号，提供本地复核、导出及 Buying Group 地址分流。
 // @match        https://www.amazon.com/your-orders/*
 // @match        https://www.amazon.com/gp/css/order-history*
@@ -19,7 +19,7 @@
   const BUTTON_ID = 'amazon-tracking-assistant-button';
   const PANEL_ID = 'amazon-tracking-assistant-panel';
   const STORAGE_KEY = 'amazon-tracking-assistant-submissions-v1';
-  const SCRIPT_VERSION = '1.2.20';
+  const SCRIPT_VERSION = '1.2.21';
   const ORDER_RE = /\b\d{3}-\d{7}-\d{7}\b/g;
 
   const text = value => String(value || '').replace(/\s+/g, ' ').trim();
@@ -41,7 +41,7 @@
         group: ' group(s)', units: ' unit(s)', unknownUnits: 'Quantity unconfirmed', waiting: 'Number unverified',
         departed: 'Left the shipper facility', step: 'Step {step}', conflict: 'Conflicting progress, review',
         numbered: 'Number issued', unchecked: 'Transit not verified', receipt: 'Warehouse receipt · Unconfirmed', check: 'Duplicate check',
-        notice: 'Order suffix / group · Verify receipt with the warehouse. Check Buying Group history in the workbench.', cached: ' · Cached results',
+        notice: 'Order suffix / group · Verify receipt with the warehouse. Check reporting history with the suggested recipient.', cached: ' · Cached results',
       },
       precheck: 'Preview latest orders', previewError: 'No eligible orders or incomplete details. Check the latest order date and sign-in on Your Orders.',
       previewAsk: 'Preview {count} orders placed on {date} on this page. Read at most one detail per order missing an address. Private JSON for local routing only. Enter the browser alias.',
@@ -82,7 +82,7 @@
         group: ' 组', units: ' 件', unknownUnits: '件数待核', waiting: '待核单号',
         departed: '已离开发货方设施', step: '第 {step} 步', conflict: '进度冲突，待复核',
         numbered: '已出号', unchecked: '运输进度待核', receipt: '平台收货 · 待确认', check: '查重',
-        notice: '订单尾号 / 配送组 · 平台收货以仓库回执为准。请在工作台核对 Buying Group 历史。', cached: ' · 复用本页结果',
+        notice: '订单尾号 / 配送组 · 平台收货以仓库回执为准。请核对对应平台的报单历史。', cached: ' · 复用本页结果',
       },
       precheck: '预核最新订单', previewError: '未找到可核对的订单或资料不完整。请检查当前订单页、登录状态及最新下单日。',
       previewAsk: '预核本页 {date} 的 {count} 笔在途或待发货订单。缺地址时每单最多读取一次详情。文件含收货地址，仅用于本机分流，请私下保管。输入浏览器来源别名。',
@@ -122,7 +122,7 @@
         group: ' 組', units: ' 件', unknownUnits: '件數待核', waiting: '待核單號',
         departed: '已離開出貨方設施', step: '第 {step} 步', conflict: '進度衝突，待複核',
         numbered: '已出單號', unchecked: '運送進度待核', receipt: '平台收貨 · 待確認', check: '查重',
-        notice: '訂單尾號 / 配送組 · 平台收貨以倉庫回執為準。請在工作台核對 Buying Group 歷史。', cached: ' · 重用本頁結果',
+        notice: '訂單尾號 / 配送組 · 平台收貨以倉庫回執為準。請核對對應平台的報單歷史。', cached: ' · 重用本頁結果',
       },
       precheck: '預核最新訂單', previewError: '未找到可核對的訂單或資料不完整。請檢查目前訂單頁、登入狀態與最新下單日。',
       previewAsk: '預核本頁 {date} 的 {count} 筆運送中或待出貨訂單。缺地址時每筆最多讀一次詳情。檔案含收貨地址，僅供本機分流，請妥善保管。輸入瀏覽器來源別名。',
@@ -752,6 +752,276 @@
     if (!addresses.length) return '';
     return unique(addresses).length === 1 ? addresses[0] : invalid;
   }
+  // Amazon-only suggestions. The two standalone scripts share confirmed warehouse
+  // fingerprints, never orders, aliases, plaintext addresses or reporting permissions.
+  const receiverPrefix = 'amazontrack-receiver-v1:';
+  const receiverSites = ['Buying Group', 'MOD', 'BFMR'];
+  const receiverCopy = {
+    'zh-CN': {
+      title: '收货商', choose: '设置收货商', check: '待复核', missing: '缺地址', conflict: '地址或关联冲突', incomplete: '地址不完整',
+      shared: '多平台共址', unit: '核对单元', unavailable: '规则不可用', forget: '取消关联',
+      confirm: '为这个仓库记住以下选择？同一浏览器的同址包裹会一起更新。只保存地址摘要和选项，不报单。',
+      stale: '收货商设置已变化，请重新核对。', failed: '未能保存，请检查浏览器存储。',
+      reference: '核对会员标识', warehouse: '同步仓库', local: '本机设置',
+      hint: '按地址提示收货商。点标签可更改，报单前请核对仓库和会员。',
+    },
+    'zh-TW': {
+      title: '收貨商', choose: '設定收貨商', check: '待複核', missing: '缺地址', conflict: '地址或關聯衝突', incomplete: '地址不完整',
+      shared: '多平台共址', unit: '核對單元', unavailable: '規則不可用', forget: '取消關聯',
+      confirm: '為這個倉庫記住以下選擇？同一瀏覽器的同址包裹會一起更新。只儲存地址摘要和選項，不報單。',
+      stale: '收貨商設定已變更，請重新核對。', failed: '未能儲存，請檢查瀏覽器儲存空間。',
+      reference: '核對會員標識', warehouse: '同步倉庫', local: '本機設定',
+      hint: '按地址提示收貨商。點標籤可變更，報單前請核對倉庫和會員。',
+    },
+    en: {
+      title: 'Recipient', choose: 'Set recipient', check: 'Review', missing: 'Missing address', conflict: 'Address or order conflict', incomplete: 'Incomplete address',
+      shared: 'Shared address', unit: 'Check unit', unavailable: 'Rules unavailable', forget: 'Forget this choice',
+      confirm: 'Remember this choice for all parcels at this warehouse in this browser? Only fingerprints and the choice are saved. Nothing will be submitted.',
+      stale: 'The saved choice changed. Check again.', failed: 'Could not save. Check browser storage.',
+      reference: 'Check member ID', warehouse: 'Synced warehouse', local: 'Local choice',
+      hint: 'Select a recipient label to edit it. Check the warehouse and member ID before reporting.',
+    },
+  };
+
+  // A reference is optional only after the street or a complete unit. Keep
+  // street numbers, street direction, suite codes, locality, state and ZIP.
+  const receiverStates = new Set(('AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO ' +
+    'MT NE NV NH NJ NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY PR').split(' '));
+  const receiverSuffix = { BOULEVARD: 'BLVD', LANE: 'LN', DRIVE: 'DR', PARKWAY: 'PKWY', COURT: 'CT', HIGHWAY: 'HWY',
+    PLACE: 'PL', TERRACE: 'TER', PLAZA: 'PLZ', TRAIL: 'TRL', TURNPIKE: 'TPKE' };
+  function receiverAddress(value) {
+    if (typeof value !== 'string' || value.length > 220) return null;
+    const normalized = addressKey(value).replace(/\b[A-Z]+\b/g, word => receiverSuffix[word] || word);
+    const match = /^(\d{1,7}[A-Z]? [A-Z0-9][A-Z0-9 '-]*? (?:RD|CIR|ST|AVE|WAY|BLVD|DR|LN|PL|PKWY|CT|HWY|TER|PLZ|TRL|TPKE|LOOP|PIKE)(?: (?:N|NE|E|SE|S|SW|W|NW))?)(?: UNIT ([A-Z0-9-]{1,16}))?(?: ([A-Z]{1,3}-?\d{3,8}))? ([A-Z][A-Z '-]* [A-Z]{2} \d{5})$/.exec(normalized);
+    if (!match) return null;
+    const [, street, unit, reference, city] = match;
+    if (/\bUNIT\b/.test(street + ' ' + city) || !receiverStates.has(city.slice(-8, -6)) ||
+        city.endsWith(' 00000') || (unit && !/^(?:[A-Z]{1,3}|(?=.*\d)[A-Z0-9]+(?:-[A-Z0-9]+)*)$/.test(unit))) return null;
+    return { full: street + (unit ? ' UNIT ' + unit : '') + ' ' + city,
+      building: street + ' ' + city, unit, annotated: !!reference };
+  }
+
+  function receiverRules(locations) {
+    const known = new Map();
+    for (const row of Array.isArray(locations) ? locations : []) {
+      const a = receiverAddress(row?.key);
+      if (!a) continue;
+      if (!known.has(a.building)) known.set(a.building, new Set());
+      known.get(a.building).add(a.full);
+    }
+    return { warehouses: known, digests: new Map() };
+  }
+
+  async function receiverId(address) {
+    const hash = value => amazonDigest([receiverPrefix, value]);
+    const building = await hash(address.building);
+    const full = address.unit ? await hash(address.full) : building;
+    return building && full ? { key: receiverPrefix + building, full, building } : null;
+  }
+
+  function receiverState(address, id, known) {
+    const mod = known.warehouses.get(address.building);
+    const synced = !!mod?.has(address.full);
+    try {
+      if (!id) throw Error();
+      const raw = localStorage.getItem(id.key);
+      const choices = raw === null ? {} : JSON.parse(raw);
+      if (!choices || typeof choices !== 'object' || Array.isArray(choices) ||
+          Object.entries(choices).some(([k, v]) => !/^\d{1,3}(?:\.\d{1,3}){31}$/.test(k) ||
+            !(receiverSites.includes(v) || v === 'shared'))) throw Error();
+      const manual = choices[id.full];
+      const noUnit = choices[id.building] || mod?.has(address.building);
+      const hasUnits = Object.keys(choices).some(k => k !== id.building) ||
+        (mod && (mod.size > 1 || !mod.has(address.building)));
+      const mixed = (noUnit && (address.unit || hasUnits)) || (!address.unit && hasUnits);
+      const shared = manual === 'shared' || (synced && manual && manual !== 'MOD');
+      const reason = mixed ? 'unit' : shared ? 'shared' : '';
+      return { raw, choices, manual, synced, reason, site: reason ? '' : synced ? 'MOD' : manual };
+    } catch (_) {
+      return { reason: 'unavailable' };
+    }
+  }
+
+  const receiverChanged = 'amazontrack-receiver-change';
+  const receiverViews = new WeakMap();
+  function refreshReceivers() {
+    for (const parent of receiverPanels()) {
+      for (const view of parent?.querySelectorAll('[data-receiver]') || []) receiverViews.get(view)?.();
+    }
+  }
+
+  function receiverBadge(destination, known) {
+    const words = receiverWords(), address = receiverAddress(destination);
+    const view = document.createElement('span');
+    view.dataset.receiver = '';
+    Object.assign(view.style, { display: 'inline-flex', flexWrap: 'wrap', alignItems: 'center', gap: '5px',
+      font: '500 13px/1.5 system-ui', color: '#8a4b00', verticalAlign: 'middle' });
+    const review = reason => {
+      view.textContent = words.title + ' · ' + (reason === 'missing' ? words.missing :
+        words.check + ' (' + words[reason] + ')');
+    };
+    if (!address) {
+      review(destination === null ? 'conflict' : destination ? 'incomplete' : 'missing');
+      return view;
+    }
+    const button = (title, fn) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = title;
+      Object.assign(b.style, { border: '1px solid #bbd6d3', background: '#f0f9f7', color: '#075e56',
+        borderRadius: '6px', padding: '3px 7px', cursor: 'pointer', font: 'inherit' });
+      b.onclick = event => {
+        event.preventDefault?.();
+        event.stopPropagation?.();
+        if (event.isTrusted) fn();
+      };
+      view.append(b);
+      return b;
+    };
+    view.textContent = words.title + ' …';
+    if (!known.digests.has(address.full)) known.digests.set(address.full, receiverId(address));
+    known.digests.get(address.full).then(id => {
+      const paint = () => {
+        const state = receiverState(address, id, known);
+        view.replaceChildren();
+        if (state.reason === 'unavailable') { review(state.reason); return; }
+        if (state.reason) review(state.reason);
+        const label = state.site ? words.title + ' · ' + state.site : words.choose;
+        const toggle = button(label, () => {
+          if (toggle.getAttribute('aria-expanded') === 'true') { paint(); return; }
+          toggle.setAttribute('aria-expanded', 'true');
+          const choices = [...receiverSites, 'shared', ...(state.manual ? [''] : [])];
+          for (const choice of choices) {
+            const name = choice === 'shared' ? words.shared : choice || words.forget;
+            button(name, () => {
+              if (choice === state.manual || !window.confirm(words.confirm + '\n' + address.full + '\n→ ' + name)) {
+                paint();
+                return;
+              }
+              try {
+                if (localStorage.getItem(id.key) !== state.raw) { paint(); window.alert(words.stale); return; }
+                if (choice) state.choices[id.full] = choice;
+                else delete state.choices[id.full];
+                const updated = Object.keys(state.choices).length ? JSON.stringify(state.choices) : null;
+                if (updated === null) localStorage.removeItem(id.key);
+                else localStorage.setItem(id.key, updated);
+                if (localStorage.getItem(id.key) !== updated) throw Error();
+              } catch (_) { paint(); window.alert(words.failed); return; }
+              // Storage events only fire in other tabs. No address data in this event.
+              if (window.dispatchEvent) window.dispatchEvent(new Event(receiverChanged));
+              else refreshReceivers();
+            });
+          }
+        });
+        toggle.setAttribute('aria-expanded', 'false');
+        toggle.title = (state.synced ? words.warehouse : words.local) + ' · ' + words.hint;
+        if (state.reason === 'unit' && !state.manual) toggle.remove();
+        if (state.site && address.annotated) view.append(words.reference);
+      };
+      receiverViews.set(view, paint);
+      paint();
+    });
+    return view;
+  }
+
+  function receiverConsensus(values) {
+    if (!values.length) return '';
+    if (values.includes(null)) return null;
+    const addresses = values.map(receiverAddress);
+    if (addresses.some((a, i) => !a && values[i]) || new Set(addresses.filter(Boolean).map(a => a.full)).size > 1)
+      return null;
+    if (!addresses.every(Boolean)) return '';
+    return values[Math.max(0, addresses.findIndex(a => a.annotated))];
+  }
+
+  // These are hints only. They never change packageAddress, eligibility or receipt evidence.
+  function receiverIndex(rows) {
+    const grouped = new Map();
+    for (const row of rows) {
+      const value = row.associationHold || (row.orderConfidence && row.orderConfidence !== '已确认')
+        ? null : row.destination || '';
+      for (const order of row.orders || [row.order]) {
+        if (!grouped.has(order)) grouped.set(order, []);
+        grouped.get(order).push(value);
+      }
+    }
+    return new Map([...grouped].map(([order, values]) => [order, receiverConsensus(values)]));
+  }
+
+  function receiverForRow(row, index) {
+    const ids = row.orders || [row.order];
+    if (row.associationHold || row.orderConfidence === '待复核' || !ids.length ||
+        ids.some(id => !id || index.get(id) === null)) return null;
+    return row.destination || '';
+  }
+
+  function receiverDestination(results, orders, packs) {
+    if (!results.length || results.some(r => !r.ids?.length)) return null;
+    const ids = unique(results.flatMap(r => r.ids));
+    const number = results[0].tracking;
+    if (results.some(r => r.tracking !== number)) return null;
+    const matches = number ? packs.filter(p => normalizeTracking(p.tracking) === number) : [];
+    if (matches.length > 1 || matches.some(p => !p.orders?.length || p.orders.length !== ids.length ||
+        !ids.every(id => p.orders.includes(id)) || p.associationHold || p.review ||
+        p.orderConfidence === '待复核')) return null;
+    const direct = results.map(r => r.direct).filter(v => v !== '');
+    const stored = matches.map(p => p.destination).filter(Boolean);
+    const known = ids.map(id => orders.get(id) ?? '');
+    if (direct.includes(null) || ids.some(id => orders.get(id) === null)) return null;
+    // One delivery address cannot supply the missing order in a consolidated parcel.
+    if (ids.length > 1 && !stored.length && known.some(v => !v)) return '';
+    return receiverConsensus([...known.filter(Boolean), ...direct, ...stored]);
+  }
+
+  async function receiverOrders(rows, source) {
+    const cached = previewCache.get(document);
+    let saved = new Map();
+    if (cached && (source == null || cached.payload.source === source) && Date.now() - cached.at >= 0 &&
+        Date.now() - cached.at < amazonReuseMs) {
+      const current = recentOrders();
+      if (current && cached.scope === await previewScope(current, cached.payload.source))
+        saved = receiverIndex(cached.payload.pending);
+    }
+    const map = new Map();
+    for (const row of rows) {
+      const candidates = [row.destination];
+      const perGroup = row.groups.map(g => g.destination);
+      if (perGroup.some(v => v !== '')) {
+        if (!row.destination && perGroup.some(v => v === '')) candidates.push(null);
+        candidates.push(...perGroup);
+      }
+      if (saved.has(row.order)) candidates.push(saved.get(row.order));
+      map.set(row.order, receiverConsensus(candidates.filter(a => a !== '')));
+    }
+    return map;
+  }
+
+  function previewScope(rows, source) {
+    return amazonScope([], source, rows.map(row => ({
+      ...row, groups: row.groups.map(g => JSON.stringify([previewGroup(g), g.destination])).sort(),
+    })));
+  }
+  const previewGroup = group => JSON.stringify(group.items.map(
+    i => JSON.stringify([i.asin, i.name, i.quantity]),
+  ).sort());
+
+  function receiverPreview(payload) {
+    const orders = receiverIndex(payload.pending);
+    return [...orders].map(([id, destination]) => ({ line: '…' + id.slice(-7), destination }));
+  }
+
+  let latestReceiverPanel = null;
+  const receiverWords = () => receiverCopy[locale()];
+  const receiverPanels = () => [document.getElementById(PANEL_ID), latestReceiverPanel];
+  async function receiverContext(rows) {
+    const orders = await receiverOrders(rows);
+    const last = amazonReads.get(document);
+    const age = last && Date.now() - last.at;
+    const packs = last?.key && age >= 0 && age < amazonReuseMs &&
+      last.key === await amazonScope(amazonLinks()) ? last.rows : [];
+    return { orders, packs, known: receiverRules() };
+  }
+
   // Address-only preview. The order list cannot prove shipment or a carrier ID.
   // Both userscripts deliberately share this code without a runtime dependency.
   const previewCache = new WeakMap();
@@ -933,14 +1203,15 @@
           // Counts describe the order card, never the carrier's contents or the warehouse receipt.
           const total = items.length && items.every(i => i.asin && i.name && i.quantity) &&
             items.reduce((sum, item) => sum + item.quantity, 0);
-          groups.push({ trackingUrl: link, progress: groupProgress(status),
+          groups.push({ trackingUrl: link, progress: groupProgress(status), destination: shippingAddress(box, null),
             units: Number.isSafeInteger(total) && total > 0 ? total : null });
           continue;
         }
         if (!items.length || items.some(i => !i.asin || !i.name)) return null;
         groups.push({ items, destination: shippingAddress(box, null) });
       }
-      if (groups.length) orders.set(order, forTracking ? { order, date, groups } :
+      if (groups.length) orders.set(order, forTracking ? { order, date, groups,
+        destination: shippingAddress(groups.some(g => g.destination !== '') ? header : card, null) } :
         { order, date, url: url.href, groups, destination: shippingAddress(card, null) });
     }
     return orders.size && orders.size <= 20 ? [...orders.values()] : null;
@@ -990,15 +1261,20 @@
     }
     if (!packageCountMatches(doc, ids.length)) return mismatch;
     const detail = trackerProgress(doc);
-    return tracking ? { tracking, detail } : { issue: 'missing', detail };
+    const direct = shippingAddress(doc, null);
+    return tracking ? { tracking, detail, ids, direct } : { issue: 'missing', detail, ids, direct };
   }
 
-  function currentTracking(labels, localHolds) {
+  async function currentTracking(labels, localHolds) {
     if (amazonRestricted(document)) return needsVerification(document) ? labels.verification : labels.stopped;
     const url = absoluteUrl(location.href);
     const order = trackerOrderId(url);
     if (!order || !trackerGroup(url)) return [labels.receipt, labels.mismatch].join('\n');
-    const { tracking, issue, detail } = checkedDelivery(document, order);
+    const guard = amazonGuard();
+    const context = await receiverContext([]);
+    guard();
+    const result = checkedDelivery(document, order);
+    const { tracking, issue, detail } = result;
     const promises = document.querySelectorAll('.pt-promise-main-slot');
     const promise = promises.length === 1 && groupProgress(text(promises[0].textContent));
     const progress = detail && promise?.date ? promise : { order: 'unconfirmed' };
@@ -1010,7 +1286,9 @@
       lines.push(tracking + ' · ' + labels.check + ' · ' +
         (!held ? labels.unknown : held.has(tracking) ? labels.held : labels.pending));
     }
-    return lines.join('\n');
+    const destination = receiverDestination([result], context.orders, context.packs);
+    lines.push({ line: lines.pop(), destination });
+    return { lines, known: context.known };
   }
 
   async function checkLatestTracking(labels, localHolds) {
@@ -1041,7 +1319,16 @@
     const units = n => Number.isSafeInteger(n) && n > 0 ? n + labels.units : labels.unknownUnits;
     const line = (job, issue, detail) => job.label + ' · ' + units(job.units) + ' · ' +
       progressText(job.progress, labels, issue, detail);
-    if (!links.length) return [labels.noLinks, labels.receipt, ...jobs.map(job => line(job, job.issue))].join('\n');
+    const waiting = (job, result, addresses, packs) => ({
+      line: line(job, result.issue, result.detail),
+      destination: result.issue === 'noLink' ? addresses.get(job.order) :
+        receiverDestination([result], addresses, packs),
+    });
+    if (!links.length) {
+      const { orders, packs, known } = await receiverContext(rows);
+      guard();
+      return { lines: [labels.noLinks, labels.receipt, ...jobs.map(job => waiting(job, job, orders, packs))], known };
+    }
     // Reordering unchanged groups must not cost another round of tracker reads.
     // Cache by the canonical order of links, never keep raw URLs as cache keys.
     const sorted = jobs.map((job, index) => {
@@ -1080,13 +1367,15 @@
       });
     }
 
+    const { orders: addresses, packs, known } = await receiverContext(rows);
+    guard();
     // Re-read local holds even when the page results are reused.
     const held = localHolds();
     const numbers = new Map(), lines = [];
     results.forEach(({ tracking, issue, detail }, i) => {
-      if (issue) { lines.push(line(jobs[i], issue, detail)); return; }
+      if (issue) { lines.push(waiting(jobs[i], results[i], addresses, packs)); return; }
       if (!numbers.has(tracking)) numbers.set(tracking, []);
-      numbers.get(tracking).push({ job: jobs[i], detail });
+      numbers.get(tracking).push({ job: jobs[i], detail, result: results[i] });
     });
     const packages = [...numbers].map(([number, groups]) => {
       const state = !held ? labels.unknown : held.has(number) ? labels.held : labels.pending;
@@ -1096,8 +1385,9 @@
       const conflict = stages.length > 1 || carriers.length > 1 || groups.some(({ job, detail }) =>
         detail?.conflict || conflictingProgress(job.progress, detail?.stage));
       const rows = groups.map(({ job, detail }) => line(job, null, conflict ? { conflict: true } : detail));
-      return number + ' · ' + labels.check + ' · ' + state + (groups.length > 1 ? ' · ' + labels.merged : '') +
-        '\n' + rows.join('\n');
+      const headline = number + ' · ' + labels.check + ' · ' + state + (groups.length > 1 ? ' · ' + labels.merged : '');
+      const destination = receiverDestination(groups.map(g => g.result), addresses, packs);
+      return [{ line: headline, destination }, ...rows];
     });
     const tally = (name, group) => {
       const count = group.every(job => job.units) && group.reduce((sum, job) => sum + job.units, 0);
@@ -1105,7 +1395,8 @@
     };
     const totals = tally(labels.numbered, jobs.filter((_, i) => !results[i].issue)) + '  |  ' +
       tally(labels.waiting, jobs.filter((_, i) => results[i].issue));
-    return [info + (reuse ? labels.cached : ''), totals, labels.receipt, labels.notice, ...packages, ...lines].join('\n');
+    return { lines: [info + (reuse ? labels.cached : ''), totals, labels.receipt, labels.notice,
+      receiverWords().hint, ...packages.flat(), ...lines], known };
   }
 
   async function previewOrders(rows, source) {
@@ -1114,12 +1405,7 @@
     if (!/^[\p{L}\p{N}_.-]{1,32}$/u.test(source)) throw new AmazonPageError();
     // Amazon can reorder delivery boxes. Only identical item sets share
     // an occurrence counter, just as in the desktop's pending-row matcher.
-    const groupKey = group => JSON.stringify(group.items.map(
-      i => JSON.stringify([i.asin, i.name, i.quantity]),
-    ).sort());
-    const scope = await amazonScope([], source, rows.map(row => ({
-      ...row, groups: row.groups.map(g => JSON.stringify([groupKey(g), g.destination])).sort(),
-    })));
+    const scope = await previewScope(rows, source);
     const cached = previewCache.get(document);
     const age = cached && Date.now() - cached.at;
     guard();
@@ -1136,7 +1422,7 @@
       guard();
       const occurrences = new Map();
       for (const group of row.groups) {
-        const key = groupKey(group);
+        const key = previewGroup(group);
         const copy = (occurrences.get(key) || 0) + 1;
         occurrences.set(key, copy);
         const address = group.destination === '' ? destination : group.destination;
@@ -1336,15 +1622,20 @@
   let dismissLatest = null, checkVisibleBatch = null;
   function renderTrackingLines(element, value) {
     element.textContent = '';
-    const parts = value.split(/(第 [1-9]\/[1-9] 步|Step [1-9]\/[1-9])/g);
-    for (const [i, part] of parts.entries()) {
-      if (i % 2 === 0) element.append(part);
-      else {
-        const span = document.createElement('span');
-        span.style.whiteSpace = 'nowrap';
-        span.textContent = part;
-        element.append(span);
+    const lines = typeof value === 'string' ? [value] : value.lines;
+    for (const [index, entry] of lines.entries()) {
+      if (index) element.append('\n');
+      const line = typeof entry === 'string' ? entry : entry.line;
+      for (const [i, part] of line.split(/(第 [1-9]\/[1-9] 步|Step [1-9]\/[1-9])/g).entries()) {
+        if (i % 2 === 0) element.append(part);
+        else {
+          const span = document.createElement('span');
+          span.style.whiteSpace = 'nowrap';
+          span.textContent = part;
+          element.append(span);
+        }
       }
+      if (typeof entry !== 'string') element.append(' · ', receiverBadge(entry.destination, value.known));
     }
   }
 
@@ -1355,7 +1646,7 @@
       '.order-card .product-image__qty, .order-card .delivery-box';
     const nodes = [...document.querySelectorAll(fields)];
     const snapshot = () => here ? JSON.stringify([
-      trackerProgress(document), trackingFromDeliveryCard(document),
+      trackerProgress(document), trackingFromDeliveryCard(document), shippingAddress(document, null),
       packageCountMatches(document, packageOrderLinks(document).size),
       [...document.querySelectorAll('a[href*="order-details"]')].map(link => {
         const ids = orderIds(link.href + ' ' + link.innerText);
@@ -1363,11 +1654,14 @@
       }),
       groupProgress(text(document.querySelector('.pt-promise-main-slot')?.textContent)), amazonRestricted(document),
     ]) : JSON.stringify(nodes.map(n => {
-      if (n.matches('.order-header')) return orderIds(n.innerText);
-      if (n.matches('.delivery-box')) return [...n.querySelectorAll('a[href]')].filter(isTrackingLink).map(a => {
-        const url = absoluteUrl(a.href), order = trackerOrderId(url);
-        return order && [order, trackerGroup(url)];
-      });
+      if (n.matches('.order-header')) return [orderIds(n.innerText), shippingAddress(n.closest('.order-card'), null)];
+      if (n.matches('.delivery-box')) {
+        const links = [...n.querySelectorAll('a[href]')].filter(isTrackingLink);
+        return [shippingAddress(n, null), links.map(a => {
+          const url = absoluteUrl(a.href), order = trackerOrderId(url);
+          return order && [order, trackerGroup(url)];
+        })];
+      }
       if (n.matches('.product-image__qty')) return Number(n.innerText);
       return groupProgress(text(n.innerText));
     }));
@@ -1398,20 +1692,21 @@
     }
   }
 
-  function showTrackingResult(status) {
+  function showTrackingResult(status, caption = t(onTracker() ? 'checkCurrent' : 'checkTracking')) {
     if (amazonRestricted(document)) return window.alert(status);
     const host = document.createElement('div');
     host.id = 'amazon-tracking-assistant-latest-view';
     const root = host.attachShadow({ mode: 'closed' });
+    latestReceiverPanel = root;
     const panel = document.createElement('section');
     panel.setAttribute('role', 'dialog');
-    panel.setAttribute('aria-label', t(onTracker() ? 'checkCurrent' : 'checkTracking'));
+    panel.setAttribute('aria-label', caption);
     Object.assign(panel.style, { position: 'fixed', left: '18px', bottom: '132px', zIndex: 1000000,
       width: 'min(800px,calc(100vw - 36px))', maxHeight: 'calc(100vh - 154px)', boxSizing: 'border-box',
       border: '1px solid #c4d3df', borderRadius: '12px', background: '#fff', color: '#172f43',
       padding: '14px', boxShadow: '0 5px 24px #173d5726', font: '14px/1.6 system-ui,sans-serif', overflow: 'auto' });
     const title = document.createElement('strong'), close = document.createElement('button');
-    title.textContent = t(onTracker() ? 'checkCurrent' : 'checkTracking') + ' · ' + SCRIPT_VERSION;
+    title.textContent = caption + ' · ' + SCRIPT_VERSION;
     close.type = 'button';
     close.textContent = t('close');
     Object.assign(close.style, { float: 'right', cursor: 'pointer', color: '#125b95', background: 'white',
@@ -1426,7 +1721,7 @@
     panel.append(close, title, lines);
     root.append(panel);
     document.body.append(host);
-    watchBatch(() => { lines.textContent = ''; host.remove(); });
+    watchBatch(() => { latestReceiverPanel = null; lines.textContent = ''; host.remove(); });
     close.focus?.({ preventScroll: true });
   }
 
@@ -1462,7 +1757,11 @@
     extractionState = 'extracting';
     updateButton();
     try {
-      downloadRouteFile(await previewOrders(rows, source), 'Amazon-Precheck-');
+      const payload = await previewOrders(rows, source);
+      downloadRouteFile(payload, 'Amazon-Precheck-');
+      dismissLatest?.();
+      showTrackingResult({ lines: [receiverWords().hint, ...receiverPreview(payload)],
+        known: receiverRules() }, t('precheck'));
     } catch {
       window.alert(t('previewError'));
     } finally {
@@ -1619,7 +1918,7 @@
         panel.append(stop);
       }
       const labels = MESSAGES[locale()].trackingLabels;
-      panel.append(make('small', labels.receipt));
+      panel.append(make('small', labels.receipt + ' · ' + receiverWords().hint));
       const warning = make('p', t('warning')); warning.style.color = '#8a4b00'; panel.append(warning, make('p', t('groupingHelp')), make('p', t('amountHelp')));
       const controls = make('div'); Object.assign(controls.style, { display: 'flex', gap: '8px', flexWrap: 'wrap', marginBottom: '8px' });
       const filter = make('input'); filter.dataset.role = 'filter'; filter.placeholder = t('filter'); filter.setAttribute('aria-label', t('filter')); filter.value = query;
@@ -1655,13 +1954,16 @@
         'Item structure (no names, URLs, order IDs or tracking numbers):', JSON.stringify(summary.diagnostics)
       ].join('\n'));
       controls.append(filter, copyNumbers, copyTable, exportCsv, routing, diagnostic); panel.append(controls, feedback);
-      const table = make('table'); Object.assign(table.style, { width: '100%', minWidth: '980px', borderCollapse: 'collapse', textAlign: 'left' });
+      const table = make('table'); Object.assign(table.style, { width: '100%', minWidth: '1060px', borderCollapse: 'collapse', textAlign: 'left' });
       const head = make('thead'), headRow = make('tr'), all = make('input'); all.type = 'checkbox'; all.setAttribute('aria-label', t('selectAll'));
       all.checked = visible.length > 0 && visible.every(row => selected.has(row.tracking));
       all.indeterminate = visible.some(row => selected.has(row.tracking)) && !all.checked;
       all.onchange = () => { visible.forEach(row => all.checked ? selected.add(row.tracking) : selected.delete(row.tracking)); render(); };
       const allCell = make('th'); allCell.append(all); headRow.append(allCell);
-      ['tracking', 'orders', 'items', 'amount', 'orderState', 'submission'].forEach(key => headRow.append(make('th', t(key)))); head.append(headRow); table.append(head);
+      ['tracking', 'receiver', 'orders', 'items', 'amount', 'orderState', 'submission'].forEach(key =>
+        headRow.append(make('th', key === 'receiver' ? receiverWords().title : t(key))));
+      head.append(headRow); table.append(head);
+      const byOrder = receiverIndex(rows), known = receiverRules();
       const body = make('tbody');
       for (const row of visible) {
         const tr = make('tr'); tr.style.borderTop = '1px solid #ddd';
@@ -1680,7 +1982,9 @@
         renderTrackingLines(progress, progressText(row.progress || { order: 'unconfirmed' }, labels, null, row.detail));
         progress.style.display = 'block';
         orderCell.append(progress);
-        tr.append(choice, make('td', row.tracking), orderCell, itemsCell, make('td', row.state === '已确认' ? money(row.amount) : t('unknown')));
+        const recipient = make('td');
+        recipient.append(receiverBadge(receiverForRow(row, byOrder), known));
+        tr.append(choice, make('td', row.tracking), recipient, orderCell, itemsCell, make('td', row.state === '已确认' ? money(row.amount) : t('unknown')));
         const confidence = make('td', stateLabel(row.orderConfidence)); if (row.orderConfidence === '待复核') confidence.style.color = '#8a4b00'; tr.append(confidence);
         const status = submissionCode(saved, row.tracking), statusCell = make('td'); statusCell.append(make('span', stateLabel(status)), make('br'));
         const mark = make('button', t(status === 'submitted' ? 'markPending' : 'markSubmitted'));
@@ -1736,7 +2040,9 @@
     if (mounted) updateButton();
   }
   window.addEventListener('languagechange', () => { if (languagePreference === 'system') { updateButton(); if (refreshPanel) refreshPanel(); } });
+  window.addEventListener(receiverChanged, refreshReceivers);
   window.addEventListener('storage', event => {
+    if (event.key === null || event.key?.startsWith(receiverPrefix)) refreshReceivers();
     if (event.key === STORAGE_KEY || event.key === null) {
       dismissLatest?.();
       if (refreshPanel) refreshPanel();

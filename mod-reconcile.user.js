@@ -5,7 +5,7 @@
 // @name:zh-TW   AmazonTrack 包裹與對帳助手
 // @name:en      AmazonTrack Package & Reconciliation Assistant
 // @namespace    https://github.com/eldridgechen/amazonTrack/mod
-// @version      1.3.14
+// @version      1.3.15
 // @description  AmazonTrack 包裹与对账助手。核对 Amazon 物流，导出至本机工作台按地址分流，在 MOD 核对收货。
 // @match        https://www.amazon.com/your-orders/*
 // @match        https://www.amazon.com/gp/css/order-history*
@@ -639,6 +639,259 @@
     if (!addresses.length) return '';
     return unique(addresses).length === 1 ? addresses[0] : invalid;
   }
+  // Amazon-only suggestions. The two standalone scripts share confirmed warehouse
+  // fingerprints, never orders, aliases, plaintext addresses or reporting permissions.
+  const receiverPrefix = 'amazontrack-receiver-v1:';
+  const receiverSites = ['Buying Group', 'MOD', 'BFMR'];
+  const receiverCopy = {
+    'zh-CN': {
+      title: '收货商', choose: '设置收货商', check: '待复核', missing: '缺地址', conflict: '地址或关联冲突', incomplete: '地址不完整',
+      shared: '多平台共址', unit: '核对单元', unavailable: '规则不可用', forget: '取消关联',
+      confirm: '为这个仓库记住以下选择？同一浏览器的同址包裹会一起更新。只保存地址摘要和选项，不报单。',
+      stale: '收货商设置已变化，请重新核对。', failed: '未能保存，请检查浏览器存储。',
+      reference: '核对会员标识', warehouse: '同步仓库', local: '本机设置',
+      hint: '按地址提示收货商。点标签可更改，报单前请核对仓库和会员。',
+    },
+  };
+
+  // A reference is optional only after the street or a complete unit. Keep
+  // street numbers, street direction, suite codes, locality, state and ZIP.
+  const receiverStates = new Set(('AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO ' +
+    'MT NE NV NH NJ NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY PR').split(' '));
+  const receiverSuffix = { BOULEVARD: 'BLVD', LANE: 'LN', DRIVE: 'DR', PARKWAY: 'PKWY', COURT: 'CT', HIGHWAY: 'HWY',
+    PLACE: 'PL', TERRACE: 'TER', PLAZA: 'PLZ', TRAIL: 'TRL', TURNPIKE: 'TPKE' };
+  function receiverAddress(value) {
+    if (typeof value !== 'string' || value.length > 220) return null;
+    const normalized = addressKey(value).replace(/\b[A-Z]+\b/g, word => receiverSuffix[word] || word);
+    const match = /^(\d{1,7}[A-Z]? [A-Z0-9][A-Z0-9 '-]*? (?:RD|CIR|ST|AVE|WAY|BLVD|DR|LN|PL|PKWY|CT|HWY|TER|PLZ|TRL|TPKE|LOOP|PIKE)(?: (?:N|NE|E|SE|S|SW|W|NW))?)(?: UNIT ([A-Z0-9-]{1,16}))?(?: ([A-Z]{1,3}-?\d{3,8}))? ([A-Z][A-Z '-]* [A-Z]{2} \d{5})$/.exec(normalized);
+    if (!match) return null;
+    const [, street, unit, reference, city] = match;
+    if (/\bUNIT\b/.test(street + ' ' + city) || !receiverStates.has(city.slice(-8, -6)) ||
+        city.endsWith(' 00000') || (unit && !/^(?:[A-Z]{1,3}|(?=.*\d)[A-Z0-9]+(?:-[A-Z0-9]+)*)$/.test(unit))) return null;
+    return { full: street + (unit ? ' UNIT ' + unit : '') + ' ' + city,
+      building: street + ' ' + city, unit, annotated: !!reference };
+  }
+
+  function receiverRules(locations) {
+    const known = new Map();
+    for (const row of Array.isArray(locations) ? locations : []) {
+      const a = receiverAddress(row?.key);
+      if (!a) continue;
+      if (!known.has(a.building)) known.set(a.building, new Set());
+      known.get(a.building).add(a.full);
+    }
+    return { warehouses: known, digests: new Map() };
+  }
+
+  async function receiverId(address) {
+    const hash = value => amazonDigest([receiverPrefix, value]);
+    const building = await hash(address.building);
+    const full = address.unit ? await hash(address.full) : building;
+    return building && full ? { key: receiverPrefix + building, full, building } : null;
+  }
+
+  function receiverState(address, id, known) {
+    const mod = known.warehouses.get(address.building);
+    const synced = !!mod?.has(address.full);
+    try {
+      if (!id) throw Error();
+      const raw = localStorage.getItem(id.key);
+      const choices = raw === null ? {} : JSON.parse(raw);
+      if (!choices || typeof choices !== 'object' || Array.isArray(choices) ||
+          Object.entries(choices).some(([k, v]) => !/^\d{1,3}(?:\.\d{1,3}){31}$/.test(k) ||
+            !(receiverSites.includes(v) || v === 'shared'))) throw Error();
+      const manual = choices[id.full];
+      const noUnit = choices[id.building] || mod?.has(address.building);
+      const hasUnits = Object.keys(choices).some(k => k !== id.building) ||
+        (mod && (mod.size > 1 || !mod.has(address.building)));
+      const mixed = (noUnit && (address.unit || hasUnits)) || (!address.unit && hasUnits);
+      const shared = manual === 'shared' || (synced && manual && manual !== 'MOD');
+      const reason = mixed ? 'unit' : shared ? 'shared' : '';
+      return { raw, choices, manual, synced, reason, site: reason ? '' : synced ? 'MOD' : manual };
+    } catch (_) {
+      return { reason: 'unavailable' };
+    }
+  }
+
+  const receiverChanged = 'amazontrack-receiver-change';
+  const receiverViews = new WeakMap();
+  function refreshReceivers() {
+    for (const parent of receiverPanels()) {
+      for (const view of parent?.querySelectorAll('[data-receiver]') || []) receiverViews.get(view)?.();
+    }
+  }
+
+  function receiverBadge(destination, known) {
+    const words = receiverWords(), address = receiverAddress(destination);
+    const view = document.createElement('span');
+    view.dataset.receiver = '';
+    Object.assign(view.style, { display: 'inline-flex', flexWrap: 'wrap', alignItems: 'center', gap: '5px',
+      font: '500 13px/1.5 system-ui', color: '#8a4b00', verticalAlign: 'middle' });
+    const review = reason => {
+      view.textContent = words.title + ' · ' + (reason === 'missing' ? words.missing :
+        words.check + ' (' + words[reason] + ')');
+    };
+    if (!address) {
+      review(destination === null ? 'conflict' : destination ? 'incomplete' : 'missing');
+      return view;
+    }
+    const button = (title, fn) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = title;
+      Object.assign(b.style, { border: '1px solid #bbd6d3', background: '#f0f9f7', color: '#075e56',
+        borderRadius: '6px', padding: '3px 7px', cursor: 'pointer', font: 'inherit' });
+      b.onclick = event => {
+        event.preventDefault?.();
+        event.stopPropagation?.();
+        if (event.isTrusted) fn();
+      };
+      view.append(b);
+      return b;
+    };
+    view.textContent = words.title + ' …';
+    if (!known.digests.has(address.full)) known.digests.set(address.full, receiverId(address));
+    known.digests.get(address.full).then(id => {
+      const paint = () => {
+        const state = receiverState(address, id, known);
+        view.replaceChildren();
+        if (state.reason === 'unavailable') { review(state.reason); return; }
+        if (state.reason) review(state.reason);
+        const label = state.site ? words.title + ' · ' + state.site : words.choose;
+        const toggle = button(label, () => {
+          if (toggle.getAttribute('aria-expanded') === 'true') { paint(); return; }
+          toggle.setAttribute('aria-expanded', 'true');
+          const choices = [...receiverSites, 'shared', ...(state.manual ? [''] : [])];
+          for (const choice of choices) {
+            const name = choice === 'shared' ? words.shared : choice || words.forget;
+            button(name, () => {
+              if (choice === state.manual || !window.confirm(words.confirm + '\n' + address.full + '\n→ ' + name)) {
+                paint();
+                return;
+              }
+              try {
+                if (localStorage.getItem(id.key) !== state.raw) { paint(); window.alert(words.stale); return; }
+                if (choice) state.choices[id.full] = choice;
+                else delete state.choices[id.full];
+                const updated = Object.keys(state.choices).length ? JSON.stringify(state.choices) : null;
+                if (updated === null) localStorage.removeItem(id.key);
+                else localStorage.setItem(id.key, updated);
+                if (localStorage.getItem(id.key) !== updated) throw Error();
+              } catch (_) { paint(); window.alert(words.failed); return; }
+              // Storage events only fire in other tabs. No address data in this event.
+              if (window.dispatchEvent) window.dispatchEvent(new Event(receiverChanged));
+              else refreshReceivers();
+            });
+          }
+        });
+        toggle.setAttribute('aria-expanded', 'false');
+        toggle.title = (state.synced ? words.warehouse : words.local) + ' · ' + words.hint;
+        if (state.reason === 'unit' && !state.manual) toggle.remove();
+        if (state.site && address.annotated) view.append(words.reference);
+      };
+      receiverViews.set(view, paint);
+      paint();
+    });
+    return view;
+  }
+
+  function receiverConsensus(values) {
+    if (!values.length) return '';
+    if (values.includes(null)) return null;
+    const addresses = values.map(receiverAddress);
+    if (addresses.some((a, i) => !a && values[i]) || new Set(addresses.filter(Boolean).map(a => a.full)).size > 1)
+      return null;
+    if (!addresses.every(Boolean)) return '';
+    return values[Math.max(0, addresses.findIndex(a => a.annotated))];
+  }
+
+  // These are hints only. They never change packageAddress, eligibility or receipt evidence.
+  function receiverIndex(rows) {
+    const grouped = new Map();
+    for (const row of rows) {
+      const value = row.associationHold || (row.orderConfidence && row.orderConfidence !== '已确认')
+        ? null : row.destination || '';
+      for (const order of row.orders || [row.order]) {
+        if (!grouped.has(order)) grouped.set(order, []);
+        grouped.get(order).push(value);
+      }
+    }
+    return new Map([...grouped].map(([order, values]) => [order, receiverConsensus(values)]));
+  }
+
+  function receiverForRow(row, index) {
+    const ids = row.orders || [row.order];
+    if (row.associationHold || row.orderConfidence === '待复核' || !ids.length ||
+        ids.some(id => !id || index.get(id) === null)) return null;
+    return row.destination || '';
+  }
+
+  function receiverDestination(results, orders, packs) {
+    if (!results.length || results.some(r => !r.ids?.length)) return null;
+    const ids = unique(results.flatMap(r => r.ids));
+    const number = results[0].tracking;
+    if (results.some(r => r.tracking !== number)) return null;
+    const matches = number ? packs.filter(p => normalizeTracking(p.tracking) === number) : [];
+    if (matches.length > 1 || matches.some(p => !p.orders?.length || p.orders.length !== ids.length ||
+        !ids.every(id => p.orders.includes(id)) || p.associationHold || p.review ||
+        p.orderConfidence === '待复核')) return null;
+    const direct = results.map(r => r.direct).filter(v => v !== '');
+    const stored = matches.map(p => p.destination).filter(Boolean);
+    const known = ids.map(id => orders.get(id) ?? '');
+    if (direct.includes(null) || ids.some(id => orders.get(id) === null)) return null;
+    // One delivery address cannot supply the missing order in a consolidated parcel.
+    if (ids.length > 1 && !stored.length && known.some(v => !v)) return '';
+    return receiverConsensus([...known.filter(Boolean), ...direct, ...stored]);
+  }
+
+  async function receiverOrders(rows, source) {
+    const cached = previewCache.get(document);
+    let saved = new Map();
+    if (cached && (source == null || cached.payload.source === source) && Date.now() - cached.at >= 0 &&
+        Date.now() - cached.at < amazonReuseMs) {
+      const current = recentOrders();
+      if (current && cached.scope === await previewScope(current, cached.payload.source))
+        saved = receiverIndex(cached.payload.pending);
+    }
+    const map = new Map();
+    for (const row of rows) {
+      const candidates = [row.destination];
+      const perGroup = row.groups.map(g => g.destination);
+      if (perGroup.some(v => v !== '')) {
+        if (!row.destination && perGroup.some(v => v === '')) candidates.push(null);
+        candidates.push(...perGroup);
+      }
+      if (saved.has(row.order)) candidates.push(saved.get(row.order));
+      map.set(row.order, receiverConsensus(candidates.filter(a => a !== '')));
+    }
+    return map;
+  }
+
+  function previewScope(rows, source) {
+    return amazonScope([], source, rows.map(row => ({
+      ...row, groups: row.groups.map(g => JSON.stringify([previewGroup(g), g.destination])).sort(),
+    })));
+  }
+  const previewGroup = group => JSON.stringify(group.items.map(
+    i => JSON.stringify([i.asin, i.name, i.quantity]),
+  ).sort());
+
+  function receiverPreview(payload) {
+    const orders = receiverIndex(payload.pending);
+    return [...orders].map(([id, destination]) => ({ line: '…' + id.slice(-7), destination }));
+  }
+
+  const receiverWords = () => receiverCopy['zh-CN'];
+  const receiverPanels = () => [panel];
+  async function receiverContext(rows) {
+    const db = load(), source = alias.value.trim();
+    const orders = await receiverOrders(rows, source);
+    const packs = source && source === GM_getValue('mod-source', '') ? db.packs.map(p =>
+      p.source === source ? p : { tracking: p.tracking, associationHold: true }) : [];
+    if (source !== alias.value.trim()) throw new AmazonReadStop();
+    return { orders, packs, known: receiverRules(db.locations) };
+  }
+
   // Address-only preview. The order list cannot prove shipment or a carrier ID.
   // Both userscripts deliberately share this code without a runtime dependency.
   const previewCache = new WeakMap();
@@ -820,14 +1073,15 @@
           // Counts describe the order card, never the carrier's contents or the warehouse receipt.
           const total = items.length && items.every(i => i.asin && i.name && i.quantity) &&
             items.reduce((sum, item) => sum + item.quantity, 0);
-          groups.push({ trackingUrl: link, progress: groupProgress(status),
+          groups.push({ trackingUrl: link, progress: groupProgress(status), destination: shippingAddress(box, null),
             units: Number.isSafeInteger(total) && total > 0 ? total : null });
           continue;
         }
         if (!items.length || items.some(i => !i.asin || !i.name)) return null;
         groups.push({ items, destination: shippingAddress(box, null) });
       }
-      if (groups.length) orders.set(order, forTracking ? { order, date, groups } :
+      if (groups.length) orders.set(order, forTracking ? { order, date, groups,
+        destination: shippingAddress(groups.some(g => g.destination !== '') ? header : card, null) } :
         { order, date, url: url.href, groups, destination: shippingAddress(card, null) });
     }
     return orders.size && orders.size <= 20 ? [...orders.values()] : null;
@@ -877,7 +1131,8 @@
     }
     if (!packageCountMatches(doc, ids.length)) return mismatch;
     const detail = trackerProgress(doc);
-    return tracking ? { tracking, detail } : { issue: 'missing', detail };
+    const direct = shippingAddress(doc, null);
+    return tracking ? { tracking, detail, ids, direct } : { issue: 'missing', detail, ids, direct };
   }
 
   function holdLabel(held, id, labels) {
@@ -886,12 +1141,16 @@
     return held.wrapped.has(id) ? labels.wrapped : labels.pending;
   }
 
-  function currentTracking(labels, localHolds) {
+  async function currentTracking(labels, localHolds) {
     if (amazonRestricted(document)) return needsVerification(document) ? labels.verification : labels.stopped;
     const url = absoluteUrl(location.href);
     const order = trackerOrderId(url);
     if (!order || !trackerGroup(url)) return [labels.receipt, labels.mismatch].join('\n');
-    const { tracking, issue, detail } = checkedDelivery(document, order);
+    const guard = amazonGuard();
+    const context = await receiverContext([]);
+    guard();
+    const result = checkedDelivery(document, order);
+    const { tracking, issue, detail } = result;
     const promises = document.querySelectorAll('.pt-promise-main-slot');
     const promise = promises.length === 1 && groupProgress(text(promises[0].textContent));
     const progress = detail && promise?.date ? promise : { order: 'unconfirmed' };
@@ -903,22 +1162,29 @@
       lines.push(tracking + ' · ' + labels.check + ' · ' +
         holdLabel(held, tracking, labels));
     }
-    return lines.join('\n');
+    const destination = receiverDestination([result], context.orders, context.packs);
+    lines.push({ line: lines.pop(), destination });
+    return { lines, known: context.known };
   }
 
   // The result belongs to this tab and these visible order cards only.
   let dismissLatest = null, checkVisibleBatch = null;
   function renderTrackingLines(element, value) {
     element.textContent = '';
-    const parts = value.split(/(第 [1-9]\/[1-9] 步|Step [1-9]\/[1-9])/g);
-    for (const [i, part] of parts.entries()) {
-      if (i % 2 === 0) element.append(part);
-      else {
-        const span = document.createElement('span');
-        span.style.whiteSpace = 'nowrap';
-        span.textContent = part;
-        element.append(span);
+    const lines = typeof value === 'string' ? [value] : value.lines;
+    for (const [index, entry] of lines.entries()) {
+      if (index) element.append('\n');
+      const line = typeof entry === 'string' ? entry : entry.line;
+      for (const [i, part] of line.split(/(第 [1-9]\/[1-9] 步|Step [1-9]\/[1-9])/g).entries()) {
+        if (i % 2 === 0) element.append(part);
+        else {
+          const span = document.createElement('span');
+          span.style.whiteSpace = 'nowrap';
+          span.textContent = part;
+          element.append(span);
+        }
       }
+      if (typeof entry !== 'string') element.append(' · ', receiverBadge(entry.destination, value.known));
     }
   }
 
@@ -929,7 +1195,7 @@
       '.order-card .product-image__qty, .order-card .delivery-box';
     const nodes = [...document.querySelectorAll(fields)];
     const snapshot = () => here ? JSON.stringify([
-      trackerProgress(document), trackingFromDeliveryCard(document),
+      trackerProgress(document), trackingFromDeliveryCard(document), shippingAddress(document, null),
       packageCountMatches(document, packageOrderLinks(document).size),
       [...document.querySelectorAll('a[href*="order-details"]')].map(link => {
         const ids = orderIds(link.href + ' ' + link.innerText);
@@ -937,11 +1203,14 @@
       }),
       groupProgress(text(document.querySelector('.pt-promise-main-slot')?.textContent)), amazonRestricted(document),
     ]) : JSON.stringify(nodes.map(n => {
-      if (n.matches('.order-header')) return orderIds(n.innerText);
-      if (n.matches('.delivery-box')) return [...n.querySelectorAll('a[href]')].filter(isTrackingLink).map(a => {
-        const url = absoluteUrl(a.href), order = trackerOrderId(url);
-        return order && [order, trackerGroup(url)];
-      });
+      if (n.matches('.order-header')) return [orderIds(n.innerText), shippingAddress(n.closest('.order-card'), null)];
+      if (n.matches('.delivery-box')) {
+        const links = [...n.querySelectorAll('a[href]')].filter(isTrackingLink);
+        return [shippingAddress(n, null), links.map(a => {
+          const url = absoluteUrl(a.href), order = trackerOrderId(url);
+          return order && [order, trackerGroup(url)];
+        })];
+      }
       if (n.matches('.product-image__qty')) return Number(n.innerText);
       return groupProgress(text(n.innerText));
     }));
@@ -1000,7 +1269,16 @@
     const units = n => Number.isSafeInteger(n) && n > 0 ? n + labels.units : labels.unknownUnits;
     const line = (job, issue, detail) => job.label + ' · ' + units(job.units) + ' · ' +
       progressText(job.progress, labels, issue, detail);
-    if (!links.length) return [labels.noLinks, labels.receipt, ...jobs.map(job => line(job, job.issue))].join('\n');
+    const waiting = (job, result, addresses, packs) => ({
+      line: line(job, result.issue, result.detail),
+      destination: result.issue === 'noLink' ? addresses.get(job.order) :
+        receiverDestination([result], addresses, packs),
+    });
+    if (!links.length) {
+      const { orders, packs, known } = await receiverContext(rows);
+      guard();
+      return { lines: [labels.noLinks, labels.receipt, ...jobs.map(job => waiting(job, job, orders, packs))], known };
+    }
     // Reordering unchanged groups must not cost another round of tracker reads.
     // Cache by the canonical order of links, never keep raw URLs as cache keys.
     const sorted = jobs.map((job, index) => {
@@ -1039,13 +1317,15 @@
       });
     }
 
+    const { orders: addresses, packs, known } = await receiverContext(rows);
+    guard();
     // Re-read local holds even when the page results are reused.
     const held = localHolds();
     const numbers = new Map(), lines = [];
     results.forEach(({ tracking, issue, detail }, i) => {
-      if (issue) { lines.push(line(jobs[i], issue, detail)); return; }
+      if (issue) { lines.push(waiting(jobs[i], results[i], addresses, packs)); return; }
       if (!numbers.has(tracking)) numbers.set(tracking, []);
-      numbers.get(tracking).push({ job: jobs[i], detail });
+      numbers.get(tracking).push({ job: jobs[i], detail, result: results[i] });
     });
     const packages = [...numbers].map(([number, groups]) => {
       const state = holdLabel(held, number, labels);
@@ -1055,8 +1335,9 @@
       const conflict = stages.length > 1 || carriers.length > 1 || groups.some(({ job, detail }) =>
         detail?.conflict || conflictingProgress(job.progress, detail?.stage));
       const rows = groups.map(({ job, detail }) => line(job, null, conflict ? { conflict: true } : detail));
-      return number + ' · ' + labels.check + ' · ' + state + (groups.length > 1 ? ' · ' + labels.merged : '') +
-        '\n' + rows.join('\n');
+      const headline = number + ' · ' + labels.check + ' · ' + state + (groups.length > 1 ? ' · ' + labels.merged : '');
+      const destination = receiverDestination(groups.map(g => g.result), addresses, packs);
+      return [{ line: headline, destination }, ...rows];
     });
     const tally = (name, group) => {
       const count = group.every(job => job.units) && group.reduce((sum, job) => sum + job.units, 0);
@@ -1064,7 +1345,8 @@
     };
     const totals = tally(labels.numbered, jobs.filter((_, i) => !results[i].issue)) + '  |  ' +
       tally(labels.waiting, jobs.filter((_, i) => results[i].issue));
-    return [info + (reuse ? labels.cached : ''), totals, labels.receipt, labels.notice, ...packages, ...lines].join('\n');
+    return { lines: [info + (reuse ? labels.cached : ''), totals, labels.receipt, labels.notice,
+      receiverWords().hint, ...packages.flat(), ...lines], known };
   }
 
   async function previewOrders(rows, source) {
@@ -1073,12 +1355,7 @@
     if (!/^[\p{L}\p{N}_.-]{1,32}$/u.test(source)) throw new AmazonPageError();
     // Amazon can reorder delivery boxes. Only identical item sets share
     // an occurrence counter, just as in the desktop's pending-row matcher.
-    const groupKey = group => JSON.stringify(group.items.map(
-      i => JSON.stringify([i.asin, i.name, i.quantity]),
-    ).sort());
-    const scope = await amazonScope([], source, rows.map(row => ({
-      ...row, groups: row.groups.map(g => JSON.stringify([groupKey(g), g.destination])).sort(),
-    })));
+    const scope = await previewScope(rows, source);
     const cached = previewCache.get(document);
     const age = cached && Date.now() - cached.at;
     guard();
@@ -1095,7 +1372,7 @@
       guard();
       const occurrences = new Map();
       for (const group of row.groups) {
-        const key = groupKey(group);
+        const key = previewGroup(group);
         const copy = (occurrences.get(key) || 0) + 1;
         occurrences.set(key, copy);
         const address = group.destination === '' ? destination : group.destination;
@@ -2195,7 +2472,7 @@
   }
 
   // Browser UI and userscript storage
-  const VERSION = '1.3.14';
+  const VERSION = '1.3.15';
   // Keep the original @name, @namespace and storage keys for in-place updates.
   const assistantName = 'AmazonTrack 包裹与对账助手';
   const launcherName = assistantName + ' ' + VERSION;
@@ -2389,7 +2666,10 @@
     stop.onclick = () => { stopAmazon(); stop.disabled = true; };
     for (const event of ['focus', 'popstate', 'hashchange'])
       globalThis.window?.addEventListener(event, () => checkVisibleBatch?.());
+    alias.oninput = () => { dismissLatest?.(); };
+    globalThis.window?.addEventListener(receiverChanged, refreshReceivers);
     globalThis.window?.addEventListener('storage', event => {
+      if (event.key === null || event.key?.startsWith(receiverPrefix)) refreshReceivers();
       if (event.key === STORAGE_KEY || event.key === null) dismissLatest?.();
     });
     globalThis.window?.addEventListener('pagehide', () => {
@@ -2519,13 +2799,14 @@
         group: ' 组', units: ' 件', unknownUnits: '件数待核', waiting: '待核单号',
         departed: '已离开发货方设施', step: '第 {step} 步', conflict: '进度冲突，待复核',
         numbered: '已出号', unchecked: '运输进度待核', receipt: '平台收货 · 待确认', check: '查重',
-        notice: '订单尾号 / 配送组 · 平台收货以仓库回执为准。请在工作台核对 Buying Group 历史。', cached: ' · 复用本页结果',
+        notice: '订单尾号 / 配送组 · 平台收货以仓库回执为准。请核对对应平台的报单历史。', cached: ' · 复用本页结果',
       };
       dismissLatest?.();
       const previous = note.textContent;
       amazonStopped = false;
       stop.disabled = false;
       stop.hidden = false;
+      alias.disabled = true;
       say(currentPage ? '正在核对本页物流…' : '正在核对最新物流…');
       try {
         const status = await checkLatestTracking(labels, () => heldTracking(load()));
@@ -2536,6 +2817,7 @@
       } catch (error) {
         say(error instanceof AmazonVerification ? labels.verification : labels.stopped);
       } finally {
+        alias.disabled = false;
         stop.hidden = true;
       }
     }
@@ -2553,7 +2835,12 @@
       try {
         const payload = await previewOrders(rows, source);
         download('Amazon-Precheck-' + Date.now(), payload);
-        say('预核 ' + rows.length + ' 单，' + payload.pending.length + ' 个配送组。请在工作台按地址分流，发货后再采集物流号。');
+        say('');
+        renderTrackingLines(note, { known: receiverRules(load().locations), lines: [
+          '预核 ' + rows.length + ' 单，' + payload.pending.length + ' 个配送组。发货后再采集物流号。',
+          receiverWords().hint, ...receiverPreview(payload),
+        ] });
+        watchBatch(() => { note.textContent = ''; });
       } catch {
         say('预核已停止，请检查订单详情、登录状态或页面是否变化。');
       } finally {
@@ -2874,7 +3161,33 @@
     const inScope = (r) =>
       (!scope.value || r.source === scope.value) &&
       JSON.stringify(r).toLowerCase().includes(search.value.trim().toLowerCase());
-    if (!amazon)
+    if (amazon) {
+      const records = [...db.packs, ...pending];
+      const visible = records.filter(inScope);
+      if (visible.length) {
+        const known = receiverRules(db.locations);
+        const bySource = new Map(), byNumber = new Map();
+        for (const row of records) {
+          if (!bySource.has(row.source)) bySource.set(row.source, []);
+          bySource.get(row.source).push(row);
+          if (row.tracking) {
+            const key = normalizeTracking(row.tracking);
+            byNumber.set(key, (byNumber.get(key) || 0) + 1);
+          }
+        }
+        for (const [source, rows] of bySource) bySource.set(source, receiverIndex(rows));
+        el(stats, 'small', '本机记录 · ' + receiverWords().hint);
+        const overview = el(stats, 'div');
+        Object.assign(overview.style, { maxHeight: '220px', overflowY: 'auto' });
+        for (const row of visible) {
+          const line = el(overview, 'div', row.source + ' · ' + (row.tracking ||
+            '…' + (row.order || '').slice(-7) + ' · 待补物流') + ' · ');
+          line.style.padding = '3px 0';
+          const conflict = row.tracking && byNumber.get(normalizeTracking(row.tracking)) > 1;
+          line.append(receiverBadge(conflict ? null : receiverForRow(row, bySource.get(row.source)), known));
+        }
+      }
+    } else
       el(
         stats,
         'p',
@@ -2896,7 +3209,7 @@
           'summary',
           (amazon ? (!db.locations?.length ? '待分流' :
             state === '与仓库不符' ? '未匹配 MOD 仓库' : state) : state) +
-            ' · ' + held.length + (amazon ? ' 条 · 请在本机工作台按地址分流' : ' 条 · 未计入收货对账'),
+            ' · ' + held.length + (amazon ? ' 条 · 未计入 MOD 对账，按地址分流请在工作台复核' : ' 条 · 未计入收货对账'),
         ).style.display = 'list-item';
         for (const r of held) {
           const box = el(block, 'article');

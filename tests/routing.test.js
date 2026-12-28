@@ -17,8 +17,8 @@ function core(code, end, keys) {
   return ctx.api;
 }
 const aa = core(amazon, "  window.addEventListener('languagechange'",
-  'SCRIPT_VERSION,normalizeTracking,trackingFromDeliveryCard,shippingAddress,packageAddress,mergePackageRow,routingExport,csvContent,tsvContent');
-const ma = core(mod, '// Browser UI and userscript storage', 'validatePack,normalizeTracking,trackingFromDeliveryCard,shippingAddress,packageAddress,merge');
+  'SCRIPT_VERSION,normalizeTracking,trackingFromDeliveryCard,shippingAddress,packageAddress,receiverAddress,receiverDestination,receiverIndex,receiverForRow,receiverConsensus,mergePackageRow,routingExport,csvContent,tsvContent');
+const ma = core(mod, '// Browser UI and userscript storage', 'validatePack,normalizeTracking,trackingFromDeliveryCard,shippingAddress,packageAddress,receiverAddress,receiverDestination,receiverIndex,receiverForRow,receiverConsensus,merge');
 const doc = html => parseHTML('<html><body>' + html + '</body></html>').document;
 const block = unit => '<div id="shippingAddress"><ul class="displayAddressUL">' +
   '<li class="displayAddressFullName">Private recipient</li>' +
@@ -171,5 +171,58 @@ test('专用字段排除粘连双号，常见复制分隔只归一化完整的�
     assert.equal(field('94000000000  00000000001'), '');
     assert.equal(field('94000000000\n00000000001'), '');
     assert.equal(field('LOCAL-123456'), 'LOCAL-123456');
+  }
+});
+
+test('收货商按完整地址归一，会员附加标识可变，仓库单元、方向、州、邮编不能省略或替换', () => {
+  for (const api of [aa, ma]) {
+    const key = value => api.receiverAddress(value)?.full;
+    for (const raw of ['123 Test Road, Ste. C-5, Sample, Delaware 19701-0001, USA',
+      '123 Test Rd Suite C5 M0099 Sample DE 19701', '123 Test Road #C5 ABC-12345 Sample DE 19701']) {
+      assert.equal(key(raw), destination);
+    }
+    assert.equal(api.receiverAddress(destination).annotated, false);
+    assert.equal(api.receiverAddress(destination.replace(' SAMPLE', ' M0099 SAMPLE')).annotated, true);
+    const building = destination.replace(' UNIT C5', '');
+    assert.equal(key(building.replace(' SAMPLE', ' M0099 SAMPLE')), building);
+    assert.notEqual(key(destination.replace('C5', 'M0099')), building);
+    for (const raw of [building, destination.replace('C5', 'C50'), destination.replace('TEST', 'TESTER'),
+      destination.replace('123', '1234'), destination.replace('19701', '19702'), destination.replace('DE', 'MD'),
+      destination.replace('RD', 'RD NW'), destination.replace('SAMPLE', 'OTHER')]) {
+      assert.ok(key(raw), raw);
+      assert.notEqual(key(raw), destination);
+      assert.equal(api.receiverConsensus([destination, raw]), null);
+    }
+    for (const bad of ['', '19701', null, 'Private recipient', '123 TEST ST 19701',
+      '123 TEST RD UNIT SAMPLE DE 19701', '123 TEST RD UNIT C5 UNIT C6 SAMPLE DE 19701',
+      '123 TEST RD M0099 M1199 SAMPLE DE 19701', '123 TEST RD SAMPLE XX 19701', '123 TEST RD SAMPLE DE 00000'])
+      assert.equal(api.receiverAddress(bad), null, bad);
+  }
+});
+
+test('分流提示不能以合包里的一份地址填补缺失订单，订单与物流页的地址冲突必定复核', () => {
+  const a = 'order-a', b = 'order-b', alt = destination.replace('C5', 'C6');
+  const ref = destination.replace(' SAMPLE', ' M0099 SAMPLE');
+  const record = { tracking: row.tracking, ids: [a, b], direct: '' };
+  const pack = { ...row, orders: [a, b] };
+  for (const api of [aa, ma]) {
+    const result = (values, extra = {}, packs = []) =>
+      api.receiverDestination([{ ...record, ...extra }], new Map([[a, values[0]], [b, values[1]]]), packs);
+    assert.equal(result([destination, ref]), ref);
+    assert.equal(result([destination], { direct: destination }), '');
+    assert.equal(result([destination, alt]), null);
+    assert.equal(result([destination, destination], { direct: alt }), null);
+    assert.equal(result([destination, destination], { direct: null }), null);
+    assert.equal(result([], {}, [pack]), destination);
+    assert.equal(result([], { ids: [a] }, [pack]), null);
+    assert.equal(result([], {}, [{ ...pack, associationHold: true }]), null);
+    assert.equal(result([destination, destination], { ids: [] }), null);
+    assert.equal(result([destination, null]), null);
+    assert.equal(result([], { ids: [a], direct: destination }), destination);
+    assert.equal(result([], { ids: [a], tracking: undefined }), '');
+    const index = api.receiverIndex([pack, { ...row, orders: [a], destination: alt }]);
+    assert.equal(api.receiverForRow(pack, index), null);
+    assert.equal(api.receiverForRow(row, api.receiverIndex([row])), destination);
+    assert.equal(api.receiverForRow({ ...row, associationHold: true }, new Map()), null);
   }
 });

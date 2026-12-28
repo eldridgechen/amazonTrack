@@ -59,9 +59,9 @@ function fixture(mod, body, url = history, language = 'zh-CN') {
     response: p => ({ body: delivery(Number(p.split('/').pop())) }),
     advance: ms => { now += ms; },
     panel: () => mod ? root.querySelector('section > p').textContent :
-      root.querySelector('#amazon-tracking-assistant-panel').textContent,
+      document.querySelector('#amazon-tracking-assistant-panel').textContent,
     alias: () => root.querySelector('nav input'),
-    preview: () => [...root.querySelectorAll('button')].find(b => b.textContent === '预核最新订单').onclick(),
+    preview: () => [...(mod ? root : document).querySelectorAll('button')].find(b => b.textContent === '预核最新订单').onclick(),
     stopButton: () => [...root.querySelectorAll('button')].find(b => b.textContent === '中止读取'),
     stop: () => browser.stopButton().onclick(),
     rows: () => mod ? values['mod-offline-v1'].packs.map(p => p.tracking) :
@@ -435,6 +435,227 @@ for (const mod of [false, true]) {
         page.shadow().querySelector('[role=status]').textContent : page.notes.at(-1) || '';
     return page;
   }
+
+  const warehouse = (street = '777 NE Example Way M0099') =>
+    '<div class="shipping-address">' + street + ', Sample, Oregon 97002-0001</div>';
+  const atWarehouse = (n, street) => latestCard(n, [[1]], undefined, warehouse(street));
+  function localChoices(page, storage = new Map()) {
+    page.context.localStorage = {
+      getItem: k => storage.get(k) ?? null,
+      setItem: (k, v) => storage.set(k, v),
+      removeItem: k => storage.delete(k),
+    };
+    return storage;
+  }
+  async function badges(page, selector = '') {
+    const root = selector === 'table' && !mod ? page.document : page.shadow();
+    const query = (selector ? selector + ' ' : '') + '[data-receiver]';
+    for (let i = 0; i < 100; i++) {
+      const views = [...root.querySelectorAll(query)];
+      if (views.length && views.every(v => !v.textContent.includes(' …'))) return views;
+      await new Promise(resolve => setTimeout(resolve, 2));
+    }
+    assert.fail('收货商提示未显示或未完成');
+  }
+  function pick(view, name) {
+    const toggle = view.querySelector('button');
+    assert.ok(toggle, view.textContent);
+    toggle.onclick({ isTrusted: true });
+    const target = [...view.querySelectorAll('button')].find(b => b.textContent === name);
+    assert.ok(target, '缺少选项 ' + name);
+    target.onclick({ isTrusted: true });
+  }
+
+  test(prefix + ' 预核一次即可标记同仓包裹，最新物流复用，会员码可变，查重、回执与导出独立', async () => {
+    const page = checkSetup(latestCard(1, [[1], [1]]) + latestCard(2, [[1]]));
+    const storage = localChoices(page);
+    const before = structuredClone(page.values);
+    const detail = page.response;
+    page.response = (path, url) => {
+      const n = Number((url.searchParams.get('orderID') || url.searchParams.get('orderId')).slice(-1));
+      if (path.includes('order-details'))
+        return { body: detail(path, url).body.replace('M0099', n === 1 ? 'M0099' : 'M-0098') };
+      return { body: n === 2 ? details(2) : delivery(Number(url.searchParams.get('pkg')) + 1, details(1)) };
+    };
+    await page.preview();
+    const preview = await badges(page);
+    assert.equal(preview.length, 2);
+    assert.ok(preview.every(b => b.textContent === '设置收货商'));
+    assert.equal(page.log.length, 2);
+    assert.equal(storage.size, 0);
+    preview[0].querySelector('button').onclick({ isTrusted: false });
+    assert.equal(preview[0].querySelectorAll('button').length, 1);
+    page.context.window.confirm = () => false;
+    pick(preview[0], 'Buying Group');
+    assert.equal(storage.size, 0);
+    let confirmation;
+    page.context.window.confirm = s => { confirmation = s; return true; };
+    pick(preview[0], 'Buying Group');
+    assert.match(confirmation, /777 NE EXAMPLE WAY SAMPLE OR 97002/);
+    assert.doesNotMatch(confirmation, /M0099|Private|0000001/);
+    assert.equal(storage.size, 1);
+    assert.doesNotMatch(JSON.stringify([...storage]), /Private|777 NE|EXAMPLE|M0099|SAMPLE OR|https|TBA/);
+    assert.ok(preview.every(v => v.textContent.includes('收货商 · Buying Group')));
+    assert.doesNotMatch(JSON.stringify(page.downloads[0]), /Buying Group|receiver/);
+    storage.set(stateKey, JSON.stringify({ [number(1)]: { status: 'submitted' } }));
+    await page.check();
+    const views = await badges(page);
+    assert.equal(views.length, 3);
+    assert.ok(views.every(b => b.textContent.includes('Buying Group') && b.textContent.includes('核对会员标识')));
+    assert.match(page.result(), /本地同号，已拦截.*收货商 · Buying Group/);
+    assert.match(page.result(), /未显示物流号.*收货商 · Buying Group/);
+    assert.match(page.result(), /平台收货 · 待确认/);
+    assert.doesNotMatch(page.result(), /M0099|M-0098|EXAMPLE|Private|97002|已报单|已收货/);
+    assert.equal(page.log.length, 5);
+    await page.check();
+    const cached = await badges(page);
+    assert.match(page.result(), /复用本页结果/);
+    pick(cached[0], 'BFMR');
+    assert.ok(cached.every(b => b.textContent.includes('BFMR')));
+    pick(cached[0], '多平台共址');
+    assert.ok(cached.every(b => b.textContent.includes('多平台共址') && !b.textContent.includes('BFMR')));
+    pick(cached[0], '取消关联');
+    assert.equal(storage.size, 1);
+    assert.ok(cached.every(b => b.textContent === '设置收货商'));
+    assert.equal(page.log.length, 5);
+    assert.deepEqual(page.values, before);
+    assert.deepEqual(page.writes, []);
+  });
+
+  test(prefix + ' 同单元可复用选择，缺单元或不同单元不推断，另一脚本可读且可在本页清除', async () => {
+    const page = checkSetup(atWarehouse(1, '777 NE Example Way STE C-5 M0099') +
+      atWarehouse(2, '777 NE Example Way') + atWarehouse(3, '777 NE Example Way #C6'));
+    const storage = localChoices(page);
+    page.response = (_, url) => {
+      const n = Number(url.searchParams.get('orderId').slice(-1));
+      return { body: delivery(n, details(n)) };
+    };
+    await page.check();
+    const [first, missing, different] = await badges(page);
+    pick(first, 'Buying Group');
+    assert.match(missing.textContent, /核对单元/);
+    assert.equal(missing.querySelector('button'), null);
+    assert.doesNotMatch(different.textContent, /Buying Group/);
+    pick(different, 'MOD');
+    assert.match(first.textContent, /Buying Group/);
+    assert.match(different.textContent, /收货商 · MOD/);
+    const other = fixture(!mod, delivery(1, details(1) + warehouse('777 NE Example Way Unit C5 M1234')),
+      'https://www.amazon.com/progress-tracker/package?orderId=' + order(1) + '&itemId=ITEM');
+    localChoices(other, storage);
+    const check = [...other.shadow().querySelectorAll('button')].find(b => b.textContent === '核对本页物流');
+    await check.onclick({ isTrusted: true });
+    const [matched] = await badges(other);
+    assert.match(matched.textContent, /收货商 · Buying Group/);
+    assert.match(matched.textContent, /核对会员标识/);
+    assert.deepEqual(other.log, []);
+    other.context.window.confirm = () => true;
+    pick(matched, '取消关联');
+    page.listeners.get('storage')({ key: [...storage.keys()][0] });
+    assert.equal(first.textContent, '设置收货商');
+    assert.match(different.textContent, /收货商 · MOD/);
+    assert.equal(page.log.length, 3);
+    assert.deepEqual(page.writes, []);
+  });
+
+  test(prefix + ' 合包地址冲突或资料不全不推荐，物流页错单不借用卡片，读取次数不变', async () => {
+    const page = checkSetup(atWarehouse(1) + atWarehouse(2, '777 NE Example Way STE A1') +
+      latestCard(3, [[1]]) + atWarehouse(4));
+    page.response = (_, url) => {
+      const n = Number(url.searchParams.get('orderId').slice(-1));
+      return { body: n <= 2 ? delivery(1, details(1) + details(2)) :
+        n === 3 ? delivery(3, details(1) + details(3) + warehouse()) : delivery(4, details(2) + warehouse()) };
+    };
+    await page.check();
+    const views = await badges(page);
+    assert.equal(views.length, 3);
+    assert.ok(views.every(v => !v.querySelector('button')));
+    assert.match(views[0].textContent, /冲突/);
+    assert.match(views[1].textContent, /缺地址/);
+    assert.match(page.result(), /关联待复核/);
+    assert.equal(page.log.length, 4);
+    assert.deepEqual(page.writes, []);
+  });
+
+  test(prefix + ' 完整扫描使用已有订单详情指示收货商，筛选、重绘、断网和旧规则不改包裹数据', async () => {
+    const page = checkSetup(latestCard(1, [[1]]));
+    const storage = localChoices(page);
+    const lookup = page.response;
+    page.response = (path, url) => path.includes('order-details')
+      ? { body: price + lookup(path, url).body } : { body: delivery(1, details(1)) };
+    await page.read();
+    const current = () => badges(page, mod ? 'section' : 'table');
+    const before = structuredClone(page.values), writes = page.writes.length;
+    const view = (await current())[0];
+    assert.equal(view.textContent, '设置收货商');
+    assert.deepEqual(page.log, ['/progress-tracker/package', '/gp/your-account/order-details']);
+    page.response = () => { throw Error('offline'); };
+    pick(view, 'BFMR');
+    assert.match(view.textContent, /收货商 · BFMR/);
+    const key = [...storage.keys()][0], previous = storage.get(key);
+    storage.set(key, '{"invalid":"BFMR"}');
+    page.listeners.get('storage')({ key });
+    assert.match(view.textContent, /规则不可用/);
+    assert.equal(view.querySelector('button'), null);
+    storage.set(key, previous);
+    page.listeners.get('storage')({ key });
+    assert.match(view.textContent, /BFMR/);
+    const filter = mod ? page.shadow().querySelector('input[placeholder*="物流"]') : page.document.querySelector('[data-role=filter]');
+    filter.value = number(1);
+    filter.oninput();
+    assert.match((await current())[0].textContent, /收货商 · BFMR/);
+    assert.equal(page.log.length, 2);
+    assert.equal(page.writes.length, writes);
+    assert.deepEqual(page.values, before);
+  });
+
+  test(prefix + ' 规则存储被禁用、被其他页改写或写入失败时不误报保存成功', async () => {
+    const page = checkSetup(atWarehouse(1));
+    const storage = localChoices(page);
+    page.response = () => ({ body: delivery(1, details(1)) });
+    await page.check();
+    const [view] = await badges(page);
+    pick(view, 'BFMR');
+    const key = [...storage.keys()][0];
+    storage.set(key, storage.get(key).replace('BFMR', 'MOD'));
+    pick(view, 'Buying Group');
+    assert.match(page.notes.at(-1), /设置已变化/);
+    assert.match(view.textContent, /收货商 · MOD/);
+    page.context.localStorage.setItem = () => { throw Error('quota'); };
+    pick(view, 'BFMR');
+    assert.match(page.notes.at(-1), /未能保存/);
+    assert.match(view.textContent, /收货商 · MOD/);
+    page.context.localStorage.getItem = () => { throw Error('blocked'); };
+    page.listeners.get('storage')({ key });
+    assert.match(view.textContent, /规则不可用/);
+    assert.equal(page.log.length, 1);
+    assert.deepEqual(page.writes, []);
+  });
+
+  if (mod) test('包裹助手按已同步 MOD 仓库提示，跨来源同号和手动选项冲突不覆盖对账资格', async () => {
+    const page = checkSetup(atWarehouse(1));
+    const db = page.values['mod-offline-v1'];
+    db.locations = [{ id: '1', key: '777 NE EXAMPLE WAY SAMPLE OR 97002' }];
+    const storage = localChoices(page);
+    page.response = () => ({ body: delivery(1, details(1)) });
+    await page.check();
+    const [view] = await badges(page);
+    assert.match(view.textContent, /收货商 · MOD/);
+    assert.equal(storage.size, 0);
+    pick(view, 'Buying Group');
+    assert.match(view.textContent, /多平台共址/);
+    assert.doesNotMatch(view.textContent, /收货商 · Buying Group/);
+    pick(view, '取消关联');
+    assert.match(view.textContent, /收货商 · MOD/);
+    const pack = { source: 'A', orders: [order(1)], tracking: number(1),
+      destination: db.locations[0].key, review: false, items: [] };
+    db.packs = [pack, { ...pack, source: 'B' }];
+    const before = structuredClone(db);
+    await page.check();
+    assert.match(page.result(), /地址或关联冲突/);
+    assert.equal(page.log.length, 1);
+    assert.deepEqual(page.writes, []);
+    assert.deepEqual(db, before);
+  });
 
   test(prefix + ' 只读结果可选取，关闭、离页、本地标记或账号变化时清除，无额外请求', async () => {
     const page = checkSetup(latestCard(1, [[1]]));
