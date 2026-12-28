@@ -1,8 +1,12 @@
 // ==UserScript==
 // @name         MOD 对账助手 · Amazon 多账号
+// @name:zh      AmazonTrack 包裹与对账助手
+// @name:zh-CN   AmazonTrack 包裹与对账助手
+// @name:zh-TW   AmazonTrack 包裹與對帳助手
+// @name:en      AmazonTrack Package & Reconciliation Assistant
 // @namespace    https://github.com/eldridgechen/amazonTrack/mod
-// @version      1.3.13
-// @description  采集 Amazon 包裹，核对 MaxOutDeals 收货，支持本机按地址分流至 Buying Group
+// @version      1.3.14
+// @description  AmazonTrack 包裹与对账助手。核对 Amazon 物流，导出至本机工作台按地址分流，在 MOD 核对收货。
 // @match        https://www.amazon.com/your-orders/*
 // @match        https://www.amazon.com/gp/css/order-history*
 // @match        https://www.amazon.com/gp/your-account/order-history*
@@ -2096,9 +2100,10 @@
         exact.add(normalizeTracking(line.tracking));
         suspectWrap(line.tracking, wrapped);
       }
-      // Only TRACKING NUMBERS. Punctuation separates IDs, but a newline can split one ID.
-      // Never assign quantities or money to the members of an unresolved receipt.
-      for (const field of String(line.raw || '').split(/[,;，；、/／|｜·•]+/)) {
+      // Only the TRACKING NUMBERS cell. Keep dashes and line wraps inside a field.
+      // Like Desktop, treat punctuation as boundaries. Keep adjacent words attached
+      // in any language so a number embedded in prose cannot become an exact match.
+      for (const field of String(line.raw || '').split(/[^\p{L}\p{N}\s\u2010-\u2014-]+/u)) {
         suspectWrap(field, wrapped);
         for (const group of field.split(/[\r\n]+/)) {
           for (const part of [group, ...group.split(/\s+/)]) {
@@ -2190,7 +2195,10 @@
   }
 
   // Browser UI and userscript storage
-  const VERSION = '1.3.13';
+  const VERSION = '1.3.14';
+  // Keep the original @name, @namespace and storage keys for in-place updates.
+  const assistantName = 'AmazonTrack 包裹与对账助手';
+  const launcherName = assistantName + ' ' + VERSION;
   const legacyId = 'mod-local-reconciliation';
   if (document.querySelector('[data-mod-reconcile-version="' + VERSION + '"]')) return;
   const amazon = location.hostname === 'www.amazon.com';
@@ -2237,7 +2245,16 @@
     ::slotted(button[hidden]){display:none!important}
     ::slotted(button){font:600 14px/1.5 system-ui;border:1px solid #006b61;border-radius:8px;background:#006b61;color:white;cursor:pointer}
     ::slotted(button),#open,section{position:fixed;z-index:2147483645;box-shadow:0 10px 38px #123b4933}
-    ::slotted(button),#open{bottom:82px;right:18px;padding:11px 16px}
+    ::slotted(button),#open{bottom:82px;right:18px;padding:11px 16px;max-width:calc(100vw - 36px)}
+    dialog{margin:auto;padding:0;border:0;border-radius:16px;width:min(1050px,96vw);max-width:96vw;max-height:90vh;color:inherit;font:inherit;background:white}
+    dialog:modal{overscroll-behavior:contain;box-shadow:0 12px 46px #09243342}
+    dialog::backdrop{background:#122b3c4d;overflow:hidden;overscroll-behavior:contain}
+    dialog[open] section{position:static;width:100%;box-shadow:none;overscroll-behavior:contain}
+    dialog:not([open]):not(.fallback){display:none}
+    dialog.fallback{display:contents}
+    dialog header{position:sticky;top:-20px;z-index:1;padding:12px 0;background:#fff}
+    dialog nav input{min-width:0}
+    button:focus-visible,::slotted(button:focus-visible){outline:3px solid #1677bd;outline-offset:3px}
     section{right:2vw;bottom:5vh;width:min(1050px,96vw);max-height:88vh;overflow:auto;background:#fff;border-radius:16px;border:1px solid #ccdce0;padding:20px}
     header,nav{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:12px}
     strong{font-size:19px;margin-right:auto}small{display:block;color:#546a75;margin:4px 0}
@@ -2251,25 +2268,52 @@
   );
   // Keep the private panel closed. Only the versioned launcher needs to be
   // reachable as a native button on an Amazon order page.
-  const open = el(amazon ? host : root, 'button', amazon ? 'MOD 对账 ' + VERSION : 'MOD 对账', 'primary');
+  const open = el(amazon ? host : root, 'button', amazon ? launcherName : 'MOD 对账', 'primary');
   open.type = 'button';
   if (amazon) {
     el(root, 'slot').name = 'launcher';
     open.setAttribute('slot', 'launcher');
   } else open.id = 'open';
-  open.title = 'MOD 对账助手 ' + VERSION;
+  open.title = launcherName;
   // An old copy can be installed under another userscript entry. Never
   // detach that panel or touch its storage. Keep the current entry reachable.
   function separateLegacyPanel() {
     if (![...document.querySelectorAll('#' + legacyId)].some(node => node !== host)) return false;
     host.id = legacyId + '-current';
     open.style.bottom = '142px';
-    open.textContent = 'MOD 对账 ' + VERSION;
+    open.textContent = amazon ? launcherName : 'MOD 对账 ' + VERSION;
     return true;
   }
+  // On Amazon, keep the other userscript's similar-looking controls behind
+  // a native modal. MOD needs the underlying tables to stay interactive.
+  const modal = amazon ? el(root, 'dialog') : null;
+  const panel = el(modal || root, 'section');
+  panel.hidden = true;
+  const header = el(panel, 'header');
+  const heading = el(header, 'strong', amazon ? assistantName : 'MaxOutDeals · 收货对账');
+  el(header, 'small', '本地数据 · v' + VERSION);
+  const closePanel = el(header, 'button', '关闭');
+  function endPanel() {
+    if (modRead) stopModRead('已关闭面板，中止读取');
+    dismissLatest?.();
+    if (amazon && busy) stopAmazon();
+    panel.hidden = true;
+    open.hidden = false;
+    if (modal?.open) modal.close();
+  }
+  if (modal) {
+    heading.id = 'package-assistant-title';
+    modal.setAttribute('aria-labelledby', heading.id);
+    modal.onclose = () => { if (!modal.open && !panel.hidden) endPanel(); };
+    open.setAttribute('aria-haspopup', 'dialog');
+  }
+  closePanel.onclick = endPanel;
   const initiallySeparate = separateLegacyPanel();
   if ((!initiallySeparate || amazon) && typeof MutationObserver !== 'undefined') {
-    const observer = new MutationObserver(() => {
+    const observer = new MutationObserver(records => {
+      // A removed dialog can keep its open attribute after losing modal isolation.
+      if (amazon && !panel.hidden && (!host.isConnected ||
+          records.some(record => [...record.removedNodes].includes(host)))) endPanel();
       if (amazon && !host.isConnected) document.body.append(host);
       if (amazon && open.parentNode !== host) host.append(open);
       if (host.id === legacyId && separateLegacyPanel() && !amazon) observer.disconnect();
@@ -2277,18 +2321,6 @@
     observer.observe(document.body, { childList: true });
     if (amazon) observer.observe(host, { childList: true });
   }
-  const panel = el(root, 'section');
-  panel.hidden = true;
-  const header = el(panel, 'header');
-  el(header, 'strong', amazon ? 'Amazon · 包裹采集' : 'MaxOutDeals · 收货对账');
-  el(header, 'small', '本地数据 · v' + VERSION);
-  el(header, 'button', '关闭').onclick = () => {
-    if (modRead) stopModRead('已关闭面板，中止读取');
-    dismissLatest?.();
-    if (amazon && busy) stopAmazon();
-    panel.hidden = true;
-    open.hidden = false;
-  };
   const tools = el(panel, 'nav'),
     hint = el(panel, 'small'),
     note = el(panel, 'p'),
@@ -2328,7 +2360,9 @@
     }
   }
   function action(label, fn, primary = false) {
-    el(tools, 'button', label, primary ? 'primary' : '').onclick = () => run(fn);
+    const button = el(tools, 'button', label, primary ? 'primary' : '');
+    button.onclick = () => run(fn);
+    return button;
   }
   function commit(data) {
     GM_setValue(KEY, data);
@@ -2346,6 +2380,7 @@
   }
   const alias = el(tools, 'input');
   alias.placeholder = '此浏览器的来源别名';
+  alias.setAttribute('aria-label', alias.placeholder);
   alias.value = GM_getValue('mod-source', '');
   alias.hidden = !amazon;
   if (amazon) {
@@ -2365,8 +2400,12 @@
       trackingChecks.delete(document);
       amazonPageRevision++;
     });
-    hint.textContent =
-      '仅采集当前页。同一来源和页面在 2 分钟内复用成功结果，重新读取可更新。每个隔离浏览器使用唯一且固定的别名。「导出此来源」可直接用于本机工作台的 Buying Group 地址分流，无需再读 Amazon。文件含订单和收货地址，请私下保管。';
+    const inHistory = /\/(?:order-history|your-orders)(?:\/?$|\/orders(?:\/|$))/i.test(location.pathname);
+    const currentPage = onTracker();
+    note.setAttribute('role', 'status');
+    hint.textContent = (currentPage ? '核对本页仅读取已打开的物流卡，不额外请求或写入。' :
+      '核对最新物流前请确认范围。同一页的成功结果可复用 2 分钟。') +
+      '采集和导出请使用固定来源别名。文件含订单和地址，请私下保管。';
     // Only a summary and digests live here. Reuse the existing ledger without
     // keeping a second copy of destinations or writing a new collection time.
     const savedScope = (source, db) => amazonDigest([
@@ -2418,7 +2457,7 @@
         stop.hidden = true;
       }
     }
-    action('采集当前页', () => collectAmazon(false), true);
+    action('采集当前页', () => collectAmazon(false), !currentPage && !inHistory);
     action('重新读取当前页', () => collectAmazon(true));
     function heldTracking(db) {
       const marks = loadSubmissionState();
@@ -2461,8 +2500,13 @@
         (wrapped ? wrapped + ' 个本地单号疑似断行或粘连，已列为待复核。' : '') +
         '请在本机工作台打开「按地址分流」核对。');
     });
-    const inHistory = /\/(?:order-history|your-orders)(?:\/?$|\/orders(?:\/|$))/i.test(location.pathname);
-    if (inHistory || onTracker()) action(onTracker() ? '核对本页物流' : '核对最新物流', async () => {
+    if (inHistory || currentPage) {
+      const check = action(currentPage ? '核对本页物流' : '核对最新物流', checkLogistics, true);
+      check.setAttribute('aria-label', '包裹助手 · ' + check.textContent);
+      check.setAttribute('autofocus', '');
+      tools.prepend(check);
+    }
+    async function checkLogistics() {
       const labels = {
         orders: ' 笔订单 · ', pages: ' 个物流页', ask: '只核对上述范围，不读取订单详情，不写入或提交。继续吗？',
         noLinks: '没有可安全读取的物流链接，请核对订单页。', noLink: '无物流链接',
@@ -2482,7 +2526,7 @@
       amazonStopped = false;
       stop.disabled = false;
       stop.hidden = false;
-      say('正在核对最新物流…');
+      say(currentPage ? '正在核对本页物流…' : '正在核对最新物流…');
       try {
         const status = await checkLatestTracking(labels, () => heldTracking(load()));
         if (status) {
@@ -2494,7 +2538,7 @@
       } finally {
         stop.hidden = true;
       }
-    });
+    }
     if (inHistory) action('预核最新订单', async () => {
       const source = alias.value.trim();
       if (!validAlias(source)) fail('请先填写此浏览器的来源别名');
@@ -2796,7 +2840,7 @@
         db.packs.length +
         ' 个包裹' +
         (amazon
-          ? ''
+          ? ' · 待补物流 ' + pending.length + ' 组'
           : '　 MOD  ' +
             new Set(valid.map((l) => l.receipt)).size +
             ' 张收货单 / ' +
@@ -2850,10 +2894,9 @@
         el(
           block,
           'summary',
-          (amazon && !db.locations?.length ? '待 MOD 端比对' : state) +
-            ' · ' +
-            held.length +
-            ' 条 · 未计入收货对账',
+          (amazon ? (!db.locations?.length ? '待分流' :
+            state === '与仓库不符' ? '未匹配 MOD 仓库' : state) : state) +
+            ' · ' + held.length + (amazon ? ' 条 · 请在本机工作台按地址分流' : ' 条 · 未计入收货对账'),
         ).style.display = 'list-item';
         for (const r of held) {
           const box = el(block, 'article');
@@ -2899,11 +2942,12 @@
         return false;
       return JSON.stringify(r).toLowerCase().includes(search.value.trim().toLowerCase());
     });
-    el(
-      list,
-      'small',
-      '显示 ' + visible.length + ' 组 · 点击展开商品及订单号' + (amazon ? '' : ' · 数量按 Amazon → MOD 显示'),
-    );
+    if (!amazon || visible.length) {
+      el(list, 'small', (amazon ? '匹配 MOD 仓库 ' : '显示 ') + visible.length +
+        ' 组 · 点击展开商品及订单号' + (amazon ? '' : ' · 数量按 Amazon → MOD 显示'));
+    } else if (!list.children.length) {
+      el(list, 'small', db.packs.length || pending.length ? '当前筛选没有匹配的记录' : '暂无本地包裹记录');
+    }
     for (const r of visible) {
       const d = el(list, 'details'),
         s = el(d, 'summary'),
@@ -2913,7 +2957,7 @@
         s,
         'b',
         amazon ? (a.review ? '订单待复核' : '已采集') : status,
-        r.status === '数量与型号一致' || amazon ? 'ok' : '',
+        (amazon ? !a.review : r.status === '数量与型号一致') ? 'ok' : '',
       );
       el(s, 'span', r.tracking || '待拆分');
       el(
@@ -2982,13 +3026,20 @@
   }
   search.oninput = scope.onchange = mode.onchange = render;
   open.onclick = () => {
-    open.hidden = true;
+    if (!panel.hidden) return;
     panel.hidden = false;
+    if (modal && typeof modal.showModal === 'function') {
+      // Keep the invoker focusable for the browser's native return focus.
+      modal.showModal();
+    } else {
+      modal?.classList.add('fallback');
+      open.hidden = true;
+    }
     render();
   };
   say(
     amazon
-      ? '同一浏览器采集后可直接在 MOD 查看。其他浏览器请导出后导入。'
+      ? '导出此来源 → 本机工作台「按地址分流」。Buying Group 查重请追加 Carrier 历史，MOD 收货请在 MOD 页面核对。'
       : '未导入全部来源前，未匹配不代表丢件。',
   );
 })();

@@ -573,6 +573,10 @@ test('MOD 多号待拆分时仅相关导出包裹需复核，不分配收货数�
     first.match(/.{1,4}/g).join('-') + '／tba 0000 0000 0002SEE',
     first.slice(0, 9) + '\n' + first.slice(9) + '、' + second,
     first + '|' + second.toLowerCase() + 'SEE',
+    first + '+' + second,
+    'USPS：' + first + '＋TBA:' + second,
+    'USPS#' + first + '＆(' + second + ')',
+    '[' + second + '] → [' + first + ']',
   ]) {
     const multi = parseRow({ ...row, 'TRACKING NUMBERS': raw }, 'lines');
     assert.equal(multi.tracking, '');

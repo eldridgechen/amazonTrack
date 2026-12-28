@@ -332,6 +332,18 @@ function panel() {
   return { f, document, root, button, press: label => button(label).onclick() };
 }
 
+test('包裹助手在 MOD 站保留收货对账入口，允许继续核对站内表格', async () => {
+  const { f, root, button, press } = panel();
+  assert.match(button('MOD 对账').title, /AmazonTrack 包裹与对账助手/);
+  await press('MOD 对账');
+  assert.equal(root.querySelector('dialog'), null);
+  assert.match(root.querySelector('header strong').textContent, /MaxOutDeals · 收货对账/);
+  assert.equal(button('核对本页物流'), undefined);
+  assert.ok(button('同步收货'));
+  assert.equal(f.writes, 0);
+  assert.deepEqual(f.clicks, []);
+});
+
 test('MOD 收货行待拆分时面板不能将相关号提示为未见报单或收货', async () => {
   const { f, root, press } = panel();
   const destination = '123 TEST RD UNIT C5 SAMPLE DE 19701';

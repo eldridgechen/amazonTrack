@@ -44,7 +44,12 @@ function fixture(mod, body, url = history, language = 'zh-CN') {
     setTimeout: (done, ms) => { delays.push(ms); browser.onWait?.(ms); now += ms; done(); },
     Date: class extends Date { static now() { return now; } },
     localStorage: { getItem: () => null, setItem: (k, v) => writes.push([k, v]) },
-    navigator: { languages: [language] }, MutationObserver: class { observe() {} },
+    navigator: { languages: [language] }, MutationObserver: class {
+      constructor(callback) { this.callback = callback; }
+      observe(target, options) {
+        if (mod && target === document.body && !options.subtree) browser.onHostChange = this.callback;
+      }
+    },
     window: { addEventListener: (name, listener) => listeners.set(name, listener) },
     GM_getValue: (key, fallback) => structuredClone(values[key] ?? fallback),
     GM_setValue: (key, value) => { values[key] = structuredClone(value); writes.push([key, value]); },
@@ -113,11 +118,128 @@ test('Amazon 主按钮仍在也能恢复丢失的预核与物流入口，重复�
   assert.deepEqual(page.writes, []);
 });
 
+test('包裹助手沿用旧脚本标识、存储与站点权限，并显示本地化名称', () => {
+  const source = fs.readFileSync(require.resolve('../mod-reconcile.user.js'), 'utf8');
+  const meta = key => source.split('\n').filter(line => line.split(/\s+/)[1] === '@' + key)
+    .map(line => line.trim().split(/\s+/).slice(2).join(' '));
+  assert.deepEqual(meta('name'), ['MOD 对账助手 · Amazon 多账号']);
+  assert.deepEqual(meta('namespace'), ['https://github.com/eldridgechen/amazonTrack/mod']);
+  for (const locale of ['zh', 'zh-CN']) assert.deepEqual(meta('name:' + locale), ['AmazonTrack 包裹与对账助手']);
+  assert.deepEqual(meta('grant'), ['GM_getValue', 'GM_setValue']);
+  assert.deepEqual(meta('connect'), []);
+  assert.deepEqual([...new Set(meta('match').map(s => new URL(s).hostname))], ['www.amazon.com', 'www.maxoutdeals.com']);
+  const page = fixture(true, '');
+  const button = page.document.querySelector('[slot="launcher"]');
+  const version = page.document.querySelector('[data-mod-reconcile-version]').dataset.modReconcileVersion;
+  assert.deepEqual(meta('version'), [version]);
+  button.onclick();
+  assert.equal(page.alias().value, 'A');
+  assert.match(page.shadow().querySelector('header strong').textContent, /AmazonTrack 包裹与对账助手/);
+  assert.match(page.shadow().textContent, /工作台.*按地址分流/);
+  assert.match(page.shadow().textContent, /Buying Group/);
+  assert.deepEqual(page.writes, []);
+  assert.deepEqual(page.log, []);
+});
+
+test('包裹助手在 Amazon 单独打开，优先核对本页，关闭或取消后恢复入口', () => {
+  const page = fixture(true, '', 'https://www.amazon.com/progress-tracker/package?orderId=' + order(1) + '&packageIndex=0');
+  const open = page.document.querySelector('[slot="launcher"]');
+  const shadow = page.shadow(), modal = shadow.querySelector('dialog');
+  assert.ok(modal && modal.querySelector('section'));
+  assert.equal(modal.querySelector('header strong').id, modal.getAttribute('aria-labelledby'));
+  const close = [...shadow.querySelectorAll('button')].find(b => b.textContent === '关闭');
+  let launched = 0;
+  modal.showModal = () => { modal.open = true; launched++; };
+  modal.close = () => { modal.open = false; modal.onclose?.(); };
+  for (const end of ['button', 'dismiss']) {
+    open.onclick();
+    assert.equal(modal.open, true);
+    const first = shadow.querySelector('nav button');
+    assert.equal(first.textContent, '核对本页物流');
+    assert.match(first.getAttribute('aria-label'), /包裹助手.*核对本页物流/);
+    assert.ok(first.hasAttribute('autofocus'));
+    assert.match(shadow.querySelector('section > small').textContent, /不额外请求/);
+    if (end === 'button') close.onclick();
+    else modal.close();
+    assert.equal(modal.open, false);
+    assert.equal(open.hidden, false);
+    assert.equal(shadow.querySelector('section').hidden, true);
+  }
+  assert.equal(launched, 2);
+  assert.deepEqual(page.log, []);
+  assert.deepEqual(page.writes, []);
+});
+
+test('Amazon 重绘移除入口时退出弹窗，重挂后最多保留一个可用入口', () => {
+  const page = fixture(true, '');
+  const open = page.document.querySelector('[slot="launcher"]');
+  const host = open.parentNode, modal = page.shadow().querySelector('dialog');
+  modal.showModal = () => { modal.open = true; };
+  modal.close = () => { modal.open = false; modal.onclose?.(); };
+  for (const restore of [false, true]) {
+    open.onclick();
+    page.onHostChange([{ removedNodes: [] }]);
+    assert.ok(modal.open);
+    host.remove();
+    if (restore) page.document.body.append(host);
+    page.onHostChange([{ removedNodes: [host] }]);
+    assert.equal(modal.open, false);
+    assert.equal(modal.querySelector('section').hidden, true);
+    assert.equal(page.document.querySelectorAll('[slot="launcher"]').length, 1);
+    assert.ok(host.isConnected && !open.hidden);
+  }
+  assert.deepEqual(page.writes, []);
+  assert.deepEqual(page.log, []);
+});
+
+test('包裹助手没有 MOD 仓库时分列已采集与待补组，避免误报空列表或确认平台', () => {
+  const page = fixture(true, '');
+  const db = page.values['mod-offline-v1'];
+  const row = { source: 'A', destination: '123 TEST RD UNIT C5 SAMPLE DE 19701', items: [] };
+  db.packs = [{ ...row, orders: [order(1)], tracking: number(1), review: false }];
+  db.pending = [{ ...row, order: order(1), status: '待核物流' }];
+  const before = structuredClone(db);
+  const open = page.document.querySelector('[slot="launcher"]');
+  open.onclick();
+  const shadow = page.shadow();
+  assert.match(shadow.textContent, /1 个包裹.*待补物流 1 组/);
+  assert.match(shadow.querySelector('summary').textContent, /待分流.*2 条/);
+  assert.doesNotMatch(shadow.textContent, /待 MOD 端比对|显示 0 组|已入库|已收货/);
+  assert.match(shadow.textContent, /按地址分流/);
+  assert.deepEqual(db, before);
+  assert.deepEqual(page.writes, []);
+  assert.deepEqual(page.log, []);
+});
+
+test('Amazon 有仓库时区分匹配、其他地址、筛选无结果，不推断平台收货', () => {
+  const page = fixture(true, '');
+  const db = page.values['mod-offline-v1'];
+  const destination = '123 TEST RD UNIT C5 SAMPLE DE 19701';
+  const row = { source: 'A', destination, orders: [order(1)], items: [], review: true };
+  db.locations = [{ id: '1', key: destination }];
+  db.packs = [{ ...row, tracking: number(1) },
+    { ...row, tracking: number(2), destination: destination.replace('C5', 'C6') }];
+  const before = structuredClone(db);
+  page.document.querySelector('[slot="launcher"]').onclick();
+  const root = page.shadow(), filter = root.querySelector('input[placeholder*="物流"]');
+  assert.match(root.textContent, /未匹配 MOD 仓库.*1 条/);
+  assert.match(root.textContent, /匹配 MOD 仓库 1 组/);
+  assert.equal(root.querySelector('summary b').textContent, '订单待复核');
+  assert.equal(root.querySelector('summary b').classList.contains('ok'), false);
+  filter.value = 'absent';
+  filter.oninput();
+  assert.match(root.textContent, /当前筛选没有匹配的记录/);
+  assert.doesNotMatch(root.textContent, /显示 0 组|已入库|已收货/);
+  assert.deepEqual(db, before);
+  assert.deepEqual(page.writes, []);
+  assert.deepEqual(page.log, []);
+});
+
 test('MOD 在 Amazon 显示带版本的入口，仍将账本留在封闭面板', () => {
   const page = fixture(true, '');
   const open = page.document.querySelector('button[slot="launcher"]');
   const version = page.document.querySelector('[data-mod-reconcile-version]').dataset.modReconcileVersion;
-  assert.equal(open.textContent, 'MOD 对账 ' + version);
+  assert.equal(open.textContent, 'AmazonTrack 包裹与对账助手 ' + version);
   assert.equal(page.document.querySelector('section'), null);
   open.onclick();
   assert.equal(page.shadow().querySelector('section').hidden, false);
@@ -1195,7 +1317,9 @@ for (const mod of [false, true]) {
         items: [{ asin: 'B000000001', name: 'Example tablet', price: 10, quantity: 1 }],
       }));
       const download = [...page.shadow().querySelectorAll('button')].find(b => b.textContent === '导出此来源');
-      for (const sep of ['/', '|', '，', '；', '、', '／', '｜', '·', ',', ';']) {
+      const separators = ['/', '|', '，', '；', '、', '／', '｜', '·', ',', ';', '+', '＋', ':', '：',
+        '&', '＆', '‧', '・', '●', '‖', '│', '#', '(', ')', '][', '（', '）', ' → '];
+      for (const sep of separators) {
         const raw = number(2).toLowerCase() + 'SEE' + sep + postNumber.match(/.{1,4}/g).join('-');
         db.lines = [{ raw, tracking: '', void: false, receipt: 'private-receipt' }];
         const before = structuredClone(db);
@@ -1236,7 +1360,8 @@ for (const mod of [false, true]) {
         await download.onclick();
         assert.deepEqual(page.downloads.at(-1).packs.map(p => p.review), [true, true, true, false]);
       }
-      db.lines = [{ raw: 'NOTATRACKING' + postNumber + number(2) }, { raw: ups + 'XYZ' }];
+      db.lines = [{ raw: 'NOTATRACKING' + postNumber + number(2) }, { raw: ups + 'XYZ' },
+        { raw: '备注' + postNumber + '非运单', receipt: number(2) }, { raw: 'ZZZ' + ups, name: postNumber }];
       await download.onclick();
       assert.ok(page.downloads.at(-1).packs.every(p => !p.review));
       assert.deepEqual(page.writes, []);
