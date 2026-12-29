@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AmazonTrack Desktop · MOD 原站辅助
 // @namespace    https://github.com/eldridgechen/amazonTrack/desktop
-// @version      0.2.1
+// @version      0.2.2
 // @description  在 MOD 成员页面定位 Deal 及填写位置，按需复制单项内容，交由用户手工粘贴和提交。
 // @match        https://www.maxoutdeals.com/p/*
 // @exclude      https://www.maxoutdeals.com/p/home/*
@@ -76,32 +76,70 @@
     return origin + '/p/it@deals/_arg/' + match[1].replace(/%3D/gi, '=');
   }
 
+  // Only join adjacent, labelled fields inside one item. A missing model
+  // must not turn a merchant heading or the first line of an address into a SKU.
+  function skuRows(rows) {
+    const output = [];
+    const field = i => rows[i]?.line || '';
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      let line = row.line;
+      if (/^\d+\.$/.test(line) && /^TITLE\s*:/i.test(field(i + 1))) line += ' ' + field(++i);
+      if (/^(?:\d+\.\s*)?TITLE\s*:$/i.test(line) && /^UPC\s*:/i.test(field(i + 2)) &&
+          !/^(?:\d+\.\s*)?[A-Z ]+[:=]|^https?:/i.test(field(i + 1))) line += ' ' + field(++i);
+      if (!/^UPC\s*:/i.test(line)) { output.push(line === row.line ? row : { ...row, line }); continue; }
+      if (/^UPC\s*:$/i.test(line) && /^\d{12,14}(?:\s+MODEL\s*:.*)?$/i.test(field(i + 1)))
+        line += ' ' + field(++i);
+      if (/^UPC\s*:\s*\d{12,14}$/i.test(line) && /^MODEL\s*:/i.test(field(i + 1)))
+        line += ' ' + field(++i);
+      if (/\bMODEL\s*:\s*$/i.test(line) && /^(?=.{1,120}$)[\w./+#()-]+(?: [\w./+#()-]+)*$/i.test(field(i + 1)) &&
+          !/^(?:\d+\.$|(?:TITLE|MODEL|UPC|EXPIRE[SD]|AMAZON|ASIN|TARGET|BEST BUY|WALMART|COSTCO|BUY NOW|BUY URL|PRICE|TOTAL|COMMISSION|DELIVERY OPTIONS|SHIP TO ADDRESS|SHIP DIRECT|CONTENT_COPY|COMMIT|DROP OFF)\b)/i.test(field(i + 1)) &&
+          !rows[i + 1].anchors?.length)
+        line += ' ' + field(++i);
+      if (/^EXPIRE[SD]\s*:/i.test(field(i + 1))) line += ' ' + field(++i);
+      if (/\bEXPIRES\s*:\s*$/i.test(line) && /^\d{1,2}\/\d{1,2}\/\d{4}$/.test(field(i + 1)))
+        line += ' ' + field(++i);
+      line = line.replace(/^UPC\s*:\s*(\d{12,14})\s+MODEL\s*:\s*/i, 'UPC: $1 MODEL: ')
+        .replace(/\s+AMAZON PRICE CHECK:\s*\$[\d,]+\.\d{2}(?:\s*\([^()]*\))?$/i, '')
+        .replace(/\s+EXPIRES\s*:\s*(\d{1,2})\/(\d{1,2})\/(\d{4})$/i, (_, month, day, year) =>
+          ' EXPIRES: ' + month.padStart(2, '0') + '/' + day.padStart(2, '0') + '/' + year);
+      output.push({ ...row, line });
+    }
+    return output;
+  }
+
   // Ignore form controls, hidden templates and unrelated lines. Only the product
   // block is copied. Avoid reading form values even when scanning for text markers.
   function deal() {
     dealLink();
-    let first, count = 0, upcs = 0, models = 0;
-    for (const node of markers(/\b(?:TITLE|UPC|MODEL)\s*:/i)) {
+    let first, count = 0, upcs = 0, models = 0, dates = 0;
+    for (const node of markers(/\b(?:TITLE|UPC|MODEL|EXPIRE[SD])\s*:/i)) {
       const parent = node.parentElement;
       const titles = node.data.match(/\bTITLE\s*:/gi);
       if (titles) first ||= parent;
       count += titles?.length || 0;
       upcs += node.data.match(/\bUPC\s*:/gi)?.length || 0;
       models += node.data.match(/\bMODEL\s*:/gi)?.length || 0;
+      dates += node.data.match(/\bEXPIRE[SD]\s*:/gi)?.length || 0;
     }
     if (!first || count > 500) throw new AssistError('请等当前 Deal 的商品加载完成，每次最多 500 项。');
     if (upcs !== count || models !== count) throw new AssistError('商品块尚不完整，请等标题、UPC 和型号全部显示。');
 
     // The closest visible block holding every title also has to include its UPCs.
     for (let el = first; el; el = el.parentElement) {
+      if (el.matches('body,html') && el.querySelector('textarea,input[type="password"],[contenteditable]')) break;
       const raw = el.innerText;
-      if (!raw || raw.match(/\bTITLE:/gi)?.length !== count || raw.match(/\bUPC:/gi)?.length !== count ||
-          raw.match(/\bMODEL:/gi)?.length !== count) continue;
-      const matches = [...raw.matchAll(/^[ \t]*\d+\.\s*TITLE:[ \t]*([^\r\n]+)\r?\n\s*UPC:\s*(\d{12,14})\s+MODEL:[ \t]*([^\r\n]+)/gim)];
+      if (!raw || raw.match(/\bTITLE\s*:/gi)?.length !== count || raw.match(/\bUPC\s*:/gi)?.length !== count ||
+          raw.match(/\bMODEL\s*:/gi)?.length !== count || (raw.match(/\bEXPIRE[SD]\s*:/gi) || []).length !== dates) continue;
+      const block = skuRows(raw.split(/\r?\n/).map(normalize).filter(Boolean).map(line => ({ line })))
+        .map(row => row.line).join('\n');
+      const matches = [...block.matchAll(/^(?:(\d+)\.\s*)?TITLE *: *([^\n]+)\nUPC: (\d{12,14}) MODEL: ([^\n]+)/gim)];
       if (matches.length !== count) continue;
-      if (matches.some((m, i) => Number.parseInt(m[0], 10) !== i + 1)) break;
-      if (new Set(matches.map(m => m[2])).size !== count) break;
-      const lines = matches.map(([, title, upc, model], i) => {
+      if (matches.some((m, i) => m[1] ? Number(m[1]) !== i + 1 : count !== 1)) break;
+      if (new Set(matches.map(m => m[3])).size !== count) break;
+      if (matches.filter(m => /\bEXPIRES\s*:/i.test(m[4])).length !== dates)
+        throw new AssistError('到期标记有误或已过期，请核对原站。');
+      const lines = matches.map(([, , title, upc, model], i) => {
         title = normalize(title);
         model = normalize(model);
         let expires = '';
@@ -119,7 +157,8 @@
         const labels = title + ' ' + model;
         if (!title || title.length > 500 || !model || model.length > 120 || bidi.test(labels) ||
             /[\x00-\x1f\x7f\ufffd]|\/\/|www\.|[?&#]\s*[\w.%~-]+\s*=|(?:%3f|%26)\S*%3d/i.test(labels) ||
-            /\b(?:ref|tag|affid|session[-_]?id|token|utm_[a-z]+)=/i.test(labels) || /\bEXPIRES\b/i.test(model))
+            /\b(?:ref|tag|affid|session[-_]?id|token|cookie|password|authorization|utm_[a-z]+)\s*[:=]/i.test(labels) ||
+            /\b(?:EXPIRE[SD]|PRICE CHECK)\b/i.test(model))
           throw new AssistError('标题或型号有误，请在原站逐项核查。');
         return (i + 1) + '. TITLE: ' + title + '\nUPC: ' + upc + ' MODEL: ' + model + expires;
       });
@@ -300,7 +339,7 @@
     suffixes.set(full, short);
     suffixes.set(short, short);
   }
-  const invalid = '仓库地址格式不完整，请核对街道、单元、城市、州、邮编及美国国名。';
+  const invalid = '仓库地址格式不完整，请核对街道、单元、城市、州及邮编。';
   const unitError = '仓库单元缺失或有歧义，请在原站核对楼号和完整单元号。';
   const unitLabel = /^(?:UNIT|STE|SUITE|APT)\b/i;
 
@@ -350,23 +389,40 @@
   function warehouseRows(rows, last) {
     const options = rows.filter(r => /^DELIVERY OPTIONS\b/i.test(r.line));
     const headings = rows.filter(r => /^SHIP TO ADDRESS\b/i.test(r.line));
-    if (options.length !== 1 || headings.length !== 1 || rows.indexOf(options[0]) <= last)
-      throw new AssistError(invalid);
     const start = rows.indexOf(headings[0]);
-    const delivery = rows.slice(rows.indexOf(options[0]), start).map(r => r.line).join(' ').toUpperCase();
-    if (!/^DELIVERY OPTIONS\s*:\s*(?:SHIP DIRECT(?:,\s*DROP OFF)?|DROP OFF,\s*SHIP DIRECT)$/.test(delivery))
-      throw new AssistError('请在原站确认该 Deal 支持 SHIP DIRECT 直寄，不能使用仅自送或未确认的仓库。');
-    if (!/^SHIP TO ADDRESS\s*:$/i.test(headings[0].line)) throw new AssistError(invalid);
+    check(headings.length === 1 && start > last, invalid);
+    // Preserve recognized metadata for older clients. It does not identify a warehouse.
+    const option = options.length === 1 && rows.indexOf(options[0]) > last ?
+      rows.slice(rows.indexOf(options[0]), start).map(r => r.line).join(' ').toUpperCase()
+        .replace(/^DELIVERY OPTIONS\s*:\s*/, 'DELIVERY OPTIONS: ') : '';
+    const delivery = /^DELIVERY OPTIONS: (?:SHIP DIRECT(?:,\s*DROP OFF)?|DROP OFF,\s*SHIP DIRECT)$/.test(option) ? option : '';
+    const header = /^SHIP TO ADDRESS\s*:\s*(.*)$/i.exec(headings[0].line);
+    check(header && !headings[0].anchors.length, invalid);
+    const addresses = rows.slice(start + 1);
+    if (header[1]) addresses.unshift({ line: header[1], anchors: [] });
     const lines = [], buildings = new Map(), identities = new Map();
-    let icon = false;
-    for (const row of rows.slice(start + 1)) {
-      if (/^content_copy$/i.test(row.line) && !icon) {
+    let icon = false, partial = '';
+    for (const [i, row] of addresses.entries()) {
+      check(!row.anchors.length && row.line.length <= 220, invalid);
+      if (/^content_copy(?=\s|\d|$)/i.test(row.line)) check(!icon && !partial, invalid);
+      if (/^content_copy$/i.test(row.line)) {
         icon = true;
         continue;
       }
-      check(!icon || !/^content_copy\s/i.test(row.line), invalid);
-      const line = row.line.replace(/^content_copy\s+/i, '');
-      if (line.length > 220 || row.anchors.length || !/,\s*United States(?: of America)?$/i.test(line)) throw new AssistError(invalid);
+      // Never borrow a field from another card or consume a second street as a unit.
+      const part = row.line.replace(/^content_copy\s*(?=\d)/i, '');
+      const zipLine = /[ ,][A-Z]{2},?$/i.test(partial) && /^\d{5}(?:-\d{4})?(?:,|$)/.test(part);
+      let line = partial ? partial.replace(/,$/, '') + (zipLine ? ' ' : ', ') + part : part;
+      const region = / ([A-Z]{2}) \d{5}(?:-\d{4})?$/i.exec(line);
+      if (!partial && region && states.has(region[1].toUpperCase()) &&
+          !/^United States(?: of America)?$/i.test(addresses[i + 1]?.line || '')) line += ', United States';
+      check(line.length <= 220 && /^\d{1,7}[A-Z]? /i.test(line), invalid);
+      if (!/,\s*United States(?: of America)?$/i.test(line)) {
+        check(!row.separate && !/\bUnited States\b/i.test(line), invalid);
+        partial = line;
+        continue;
+      }
+      partial = '';
       icon = false;
       const { unit, zip, building, identity } = warehouseKey(line);
       const neighbor = buildings.get(building);
@@ -378,14 +434,46 @@
       identities.set(identity, zip);
       lines.push(line);
     }
-    if (!lines.length || icon) throw new AssistError(invalid);
-    return [delivery, 'SHIP TO ADDRESS:', ...lines].join('\n');
+    if (!lines.length || icon || partial) throw new AssistError(invalid);
+    return [delivery, 'SHIP TO ADDRESS:', ...lines].filter(Boolean).join('\n');
+  }
+
+  // List cards do not have a unique detail URL. Copy only validated warehouse
+  // lines from the visible tab for the user's own address book.
+  async function copyListWarehouses() {
+    const cards = [...document.querySelectorAll('md-tab-content.md-active .pf-deal-card md-card.pf-deal-surface')]
+      .filter(visible);
+    check(cards.length > 0 && cards.length <= 100, '请先在 MOD 打开有商品卡片的列表。');
+    const rows = [{ line: 'SHIP TO ADDRESS:', anchors: [] }];
+    for (const card of cards) {
+      const labels = [...card.querySelectorAll('md-card-content b,md-card-content strong')].filter(n =>
+        n.closest('md-card') === card && visible(n) && /^SHIP TO ADDRESS\s*[:：]$/i.test(normalize(n.innerText)) &&
+        !n.closest('form,aside,dialog,md-dialog,[role="dialog"]'));
+      if (!labels.length) continue;
+      const label = labels[0];
+      check(labels.length === 1 && label.parentElement.matches('div'), invalid);
+      let found = false;
+      for (let cell = label.nextElementSibling; cell; cell = cell.nextElementSibling) {
+        if (!visible(cell)) continue;
+        const links = [...cell.querySelectorAll('a')].filter(visible);
+        check(cell.matches('div') && links.length === 1 &&
+          !cell.querySelector('iframe,form,input,textarea,select,[contenteditable],aside,md-card,dialog'), invalid);
+        const line = normalize(links[0].innerText);
+        check(!bidi.test(line) && normalize(cell.innerText).replace(/^content_copy\s*/i, '') === line, invalid);
+        rows.push({ line, anchors: [], separate: true });
+        found = true;
+      }
+      check(found, invalid);
+    }
+    const addresses = warehouseRows(rows, -1).split('\n').slice(1);
+    await copy(addresses.join('\n'));
+    return '已复制本页 ' + addresses.length + ' 个去重仓库。可粘贴到 MOD 仓库地址栏。';
   }
 
   async function copyDeal(includeWarehouses) {
     const { lines, first } = deal();
     const prices = quote();
-    const rows = productRows(first, includeWarehouses);
+    const rows = skuRows(productRows(first, includeWarehouses));
     const slots = rows.map(({ line }, i) => /^UPC\s*:/i.test(line) ? i : -1).filter(i => i >= 0);
     const aligned = slots.length === lines.length && lines.every((line, i) =>
       rows[slots[i]].line === line.split('\n')[1]);
@@ -487,19 +575,89 @@
     return '已复制。请在目标页面手工粘贴并复核，尚未提交。';
   }
 
-  let host, current;
+  // Movement stays inside this shadow root. No document-level pointer hooks
+  // or storage: each member page starts in its own default corner.
+  function movable(section, grip, notice) {
+    let drag, moved = false;
+    const place = (x, y) => {
+      const { width, height } = section.getBoundingClientRect();
+      section.style.left = Math.max(0, Math.min(x, innerWidth - width)) + 'px';
+      section.style.top = Math.max(0, Math.min(y, innerHeight - height)) + 'px';
+      section.style.bottom = 'auto';
+    };
+    const fit = () => {
+      if (!section.style.top || !section.isConnected) return;
+      const { left, top } = section.getBoundingClientRect();
+      place(left, top);
+    };
+    const announce = () => {
+      const rect = section.getBoundingClientRect();
+      notice.textContent = '面板已移到' + (rect.left + rect.width / 2 < innerWidth / 2 ? '左' : '右') +
+        (rect.top + rect.height / 2 < innerHeight / 2 ? '上方' : '下方');
+    };
+    grip.title = '拖动或用方向键移动，点击换边，Home 键复位';
+    grip.setAttribute('aria-label', 'MOD 原站辅助，' + grip.title);
+    grip.onpointerdown = event => {
+      if (!event.isTrusted || event.button !== 0 || !event.isPrimary || drag) return;
+      const { left, top } = section.getBoundingClientRect();
+      grip.setPointerCapture(event.pointerId);
+      drag = { id: event.pointerId, x: event.clientX, y: event.clientY, left, top };
+      moved = false;
+    };
+    grip.onpointermove = event => {
+      if (!event.isTrusted || event.pointerId !== drag?.id) return;
+      const dx = event.clientX - drag.x, dy = event.clientY - drag.y;
+      if (!moved && Math.hypot(dx, dy) < 4) return;
+      moved = true;
+      place(drag.left + dx, drag.top + dy);
+    };
+    grip.onpointerup = grip.onpointercancel = grip.onlostpointercapture = event => {
+      if (event.pointerId !== drag?.id) return;
+      drag = null;
+      if (moved) announce();
+    };
+    grip.onclick = event => {
+      if (!event.isTrusted || (event.detail && moved)) return;
+      const { left, top, width } = section.getBoundingClientRect();
+      place(left + width / 2 < innerWidth / 2 ? innerWidth - width - 16 : 16, top);
+      announce();
+    };
+    grip.onkeydown = event => {
+      if (!event.isTrusted || event.altKey || event.ctrlKey || event.metaKey) return;
+      const step = { ArrowLeft: [-16, 0], ArrowRight: [16, 0], ArrowUp: [0, -16], ArrowDown: [0, 16] }[event.key];
+      if (event.key === 'Home') {
+        section.style.left = section.style.top = section.style.bottom = '';
+      } else if (step) {
+        const { left, top } = section.getBoundingClientRect();
+        place(left + step[0], top + step[1]);
+      } else return;
+      event.preventDefault();
+      announce();
+    };
+    const observer = typeof ResizeObserver === 'function' && new ResizeObserver(fit);
+    if (observer) observer.observe(section);
+    globalThis.addEventListener?.('resize', fit);
+    return () => {
+      if (observer) observer.disconnect();
+      globalThis.removeEventListener?.('resize', fit);
+    };
+  }
+
+  let host, current, releasePanel;
   function mount() {
     const allowed = memberPage();
-    if (host && (!allowed || current !== location.pathname)) {
+    if (host && (!allowed || current !== location.pathname || !host.isConnected)) {
+      releasePanel();
       host.remove();
-      host = null;
+      host = releasePanel = null;
     }
     if (!allowed || host?.isConnected) return;
     current = location.pathname;
     host = document.createElement('div');
     const root = host.attachShadow({ mode: 'closed' });
     // Keep the assistant's own controls separate from page-level keyboard shortcuts.
-    for (const name of ['click', 'input', 'change', 'keydown', 'keyup', 'keypress', 'paste'])
+    for (const name of ['click', 'input', 'change', 'keydown', 'keyup', 'keypress', 'paste',
+      'pointerdown', 'pointermove', 'pointerup', 'pointercancel'])
       root.addEventListener(name, event => event.stopPropagation());
     const add = (parent, tag, text) => {
       const node = document.createElement(tag);
@@ -509,20 +667,33 @@
     };
     add(root, 'style', [
       ':host{all:initial;font:14px/1.5 system-ui;color:#173346}',
-      'section{position:fixed;left:16px;bottom:16px;z-index:2147483644;max-width:calc(100vw - 32px)}',
-      'aside{background:white;border:1px solid #bbcdd6;border-radius:12px;width:min(320px,86vw);padding:14px;max-height:68vh;overflow:auto;box-shadow:0 6px 30px #00263925}',
+      'section{position:fixed;left:16px;bottom:16px;z-index:2147483644;width:max-content;max-width:calc(100vw - 32px);border-radius:10px;background:white;box-shadow:0 6px 30px #00263925}',
+      'aside{box-sizing:border-box;width:min(350px,100vw - 32px);padding:14px;max-height:min(68vh,100vh - 80px);overflow:auto;overscroll-behavior:contain}',
       'button,textarea{font:inherit;color:inherit;border:1px solid #bfcdd5;border-radius:7px;background:white;padding:5px 9px;margin:3px 3px 3px 0}',
-      'button{cursor:pointer}button:hover{background:#edf6f8}section>button{background:#16485a;color:white}section>button:hover{background:#215c71}',
+      'button{cursor:pointer}button:hover{background:#edf6f8}header{display:flex;align-items:center;background:#16485a;color:white;border-radius:9px;padding:3px}',
+      'header button{background:transparent;border:none;margin:0;min-height:32px}header button:hover{background:#2e6377}header button:focus-visible{outline:2px solid white;outline-offset:-2px}',
+      '.grip{flex:1;text-align:left;cursor:grab;touch-action:none;-webkit-user-select:none;user-select:none}.grip:active{cursor:grabbing}',
+      '.notice{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}',
       'textarea{display:block;width:100%;box-sizing:border-box;resize:vertical}label,p{display:block;margin:8px 0 0}p{color:#425e6d}',
     ].join(''));
     const section = add(root, 'section');
+    section.lang = 'zh-CN';
+    const header = add(section, 'header');
+    const grip = add(header, 'button', '⠿');
+    grip.type = 'button';
+    grip.className = 'grip';
+    const notice = add(section, 'span');
+    notice.className = 'notice';
+    notice.setAttribute('aria-live', 'polite');
     const box = add(section, 'aside');
     box.hidden = true;
+    box.id = 'tools';
+    box.setAttribute('aria-label', 'MOD 原站辅助');
     const button = (parent, label, action) => {
       const control = add(parent, 'button', label);
       control.type = 'button';
       control.onclick = async event => {
-        if (!event.isTrusted || !memberPage() || current !== location.pathname) return;
+        if (!event.isTrusted || !section.isConnected || !memberPage() || current !== location.pathname) return;
         try {
           const result = await action();
           if (result) status.textContent = result;
@@ -541,6 +712,7 @@
       first.scrollIntoView({ block: 'center' });
       return '已找到 ' + count + ' 项商品。请确认页面已完整加载。';
     });
+    if (active.test(current)) button(tools, '复制本页仓库', copyListWarehouses);
     button(tools, '复制商品', () => copy(deal().value));
     button(tools, '复制链接', () => copy(dealLink()));
     button(tools, '复制整个 Deal', () => copyDeal(false));
@@ -558,16 +730,31 @@
     }
     const status = add(box, 'p', '仅定位和复制，请核对 MOD 账号、条款与报单记录后手工操作。');
     status.setAttribute('role', 'status');
-    const toggle = button(section, 'MOD 原站辅助', () => {
-      box.hidden = !box.hidden;
-      toggle.setAttribute('aria-expanded', String(!box.hidden));
-      if (box.hidden) {
-        for (const field of box.querySelectorAll('textarea')) field.value = '';
-        status.textContent = '输入已清空。';
-      }
-    });
+    const clear = () => {
+      for (const field of box.querySelectorAll('textarea')) field.value = '';
+      status.textContent = '输入已清空。';
+    };
+    const show = state => {
+      const open = state === 'open';
+      if (state === 'closed') clear();
+      box.hidden = minimize.hidden = close.hidden = !open;
+      grip.textContent = open ? '⠿ MOD 原站辅助' : '⠿';
+      toggle.hidden = open;
+      toggle.textContent = state === 'minimized' ? '恢复 MOD 辅助' : 'MOD 原站辅助';
+      toggle.setAttribute('aria-expanded', String(open));
+      (open ? grip : toggle).focus({ preventScroll: true });
+    };
+    const toggle = button(header, 'MOD 原站辅助', () => show(box.hidden ? 'open' : 'closed'));
+    const minimize = button(header, '最小化', () => show('minimized'));
+    const close = button(header, '关闭', () => show('closed'));
+    minimize.title = '保留本页输入';
+    close.title = '关闭并清空输入';
+    minimize.hidden = close.hidden = true;
     toggle.setAttribute('aria-expanded', 'false');
+    toggle.setAttribute('aria-controls', box.id);
     document.body.append(host);
+    const disconnect = movable(section, grip, notice);
+    releasePanel = () => { clear(); disconnect(); };
   }
 
   // Member navigation is populated asynchronously. No product scan until a click.

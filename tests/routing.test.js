@@ -17,8 +17,8 @@ function core(code, end, keys) {
   return ctx.api;
 }
 const aa = core(amazon, "  window.addEventListener('languagechange'",
-  'SCRIPT_VERSION,normalizeTracking,trackingFromDeliveryCard,shippingAddress,packageAddress,receiverAddress,receiverDestination,receiverIndex,receiverForRow,receiverConsensus,mergePackageRow,routingExport,csvContent,tsvContent');
-const ma = core(mod, '// Browser UI and userscript storage', 'validatePack,normalizeTracking,trackingFromDeliveryCard,shippingAddress,packageAddress,receiverAddress,receiverDestination,receiverIndex,receiverForRow,receiverConsensus,merge');
+  'SCRIPT_VERSION,normalizeTracking,trackingFromDeliveryCard,shippingAddress,packageAddress,receiverAddress,warehouseCandidates,receiverDestination,receiverIndex,receiverForRow,receiverConsensus,mergePackageRow,routingExport,csvContent,tsvContent');
+const ma = core(mod, '// Browser UI and userscript storage', 'validatePack,normalizeTracking,trackingFromDeliveryCard,shippingAddress,packageAddress,receiverAddress,warehouseCandidates,receiverDestination,receiverIndex,receiverForRow,receiverConsensus,merge');
 const doc = html => parseHTML('<html><body>' + html + '</body></html>').document;
 const block = unit => '<div id="shippingAddress"><ul class="displayAddressUL">' +
   '<li class="displayAddressFullName">Private recipient</li>' +
@@ -26,6 +26,27 @@ const block = unit => '<div id="shippingAddress"><ul class="displayAddressUL">' 
   '<li class="displayAddressAddressLine2">Suite ' + unit + '</li>' +
   '<li class="displayAddressCityStateOrRegionPostalCode">Sample, Delaware 19701-0001</li></ul></div>';
 const destination = '123 TEST RD UNIT C5 SAMPLE DE 19701';
+
+test('仓库粘贴仅保留完整美国地址，忽略名称、附加会员码、导航和配送方式', () => {
+  for (const api of [aa, ma]) {
+    const parse = raw => Array.from(api.warehouseCandidates(raw));
+    const address = '123 Test Road,Suite C-5 M123456,Sample,Delaware 19701-0001,United States';
+    const multiline = '123 Test Rd\n#C5 BG-9876\nSample\nDE\n19701';
+    const header = 'DELIVERY OPTIONS: DROP OFF, SHIP DIRECT\nSHIP TO ADDRESS:\n';
+    const other = destination.replace('C5', 'C6');
+    assert.deepEqual(parse('Private recipient\n' + multiline), [destination]);
+    assert.deepEqual(parse(header + address + '\n' + multiline + '\n' + other), [destination, other]);
+    assert.deepEqual(parse('DELIVERY OPTIONS\nSHIP DIRECT\nSHIP TO ADDRESS\ncontent_copy ' + address +
+      ' content_copy ' + other), [destination, other]);
+    assert.deepEqual(parse(header + address + '\nBilling Address:\n' + other), [destination]);
+    for (const prefix of ['DELIVERY OPTIONS: DROP OFF\n', 'DELIVERY OPTIONS\nDROP OFF\n',
+      'DELIVERY OPTIONS: NO SHIP DIRECT\n', ''])
+      assert.deepEqual(parse(prefix + 'ship to address:\n' + address + '\n' + other.toLowerCase()), [destination, other]);
+    for (const bad of [header + address + '\nSHIP TO ADDRESS:\n' + other, '123 Test Road DE 19701', '19701',
+      '123 Test Road Unit C5 Unit C6 Sample DE 19701', '123 Test Road Sample XX 19701', '\u202e' + address])
+      assert.deepEqual(parse(bad), []);
+  }
+});
 const row = { tracking: 'TBA000000000001', orders: ['100-0000000-0000001'], destination,
   orderConfidence: '已确认', state: '已确认', amount: 20, submissionState: 'pending',
   items: [{ name: 'Example', asin: 'B000000001', quantity: 2, price: 10 }] };

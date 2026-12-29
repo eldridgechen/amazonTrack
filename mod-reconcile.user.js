@@ -5,7 +5,7 @@
 // @name:zh-TW   AmazonTrack 包裹與對帳助手
 // @name:en      AmazonTrack Package & Reconciliation Assistant
 // @namespace    https://github.com/eldridgechen/amazonTrack/mod
-// @version      1.3.15
+// @version      1.3.16
 // @description  AmazonTrack 包裹与对账助手。核对 Amazon 物流，导出至本机工作台按地址分流，在 MOD 核对收货。
 // @match        https://www.amazon.com/your-orders/*
 // @match        https://www.amazon.com/gp/css/order-history*
@@ -639,8 +639,8 @@
     if (!addresses.length) return '';
     return unique(addresses).length === 1 ? addresses[0] : invalid;
   }
-  // Amazon-only suggestions. The two standalone scripts share confirmed warehouse
-  // fingerprints, never orders, aliases, plaintext addresses or reporting permissions.
+  // On Amazon the standalone scripts share only local fingerprints and choices.
+  // These suggestions never grant eligibility for reporting or reconciliation.
   const receiverPrefix = 'amazontrack-receiver-v1:';
   const receiverSites = ['Buying Group', 'MOD', 'BFMR'];
   const receiverCopy = {
@@ -650,7 +650,13 @@
       confirm: '为这个仓库记住以下选择？同一浏览器的同址包裹会一起更新。只保存地址摘要和选项，不报单。',
       stale: '收货商设置已变化，请重新核对。', failed: '未能保存，请检查浏览器存储。',
       reference: '核对会员标识', warehouse: '同步仓库', local: '本机设置',
-      hint: '按地址提示收货商。点标签可更改，报单前请核对仓库和会员。',
+      hint: '下拉框只改此包裹或配送组。地址标签影响同仓包裹。报单前请核对会员和平台历史。',
+      parcel: '仅此包裹', group: '仅此组', reset: '取消指定', assigned: '已指定', fromGroup: '配送组指定',
+      all: '全部平台', none: '未分配', copy: '复制该平台单号', handoff: '复制给工作台', copied: '已复制', skipped: '跳过待核或同号', noCopy: '没有可复制的单号',
+      copyError: '无法复制，请检查剪贴板权限。', book: '仓库地址簿', paste: '粘贴街道、单元、城市、州、邮编，可粘贴整段 Deal。不要填写姓名或电话。',
+      rules: '此浏览器仅记仓库编号和平台。可重新粘贴地址替换，留空只改平台。', select: '识别地址', save: '保存所选',
+      edit: '修改', remove: '删除', cancel: '取消', saved: '已保存', invalid: '请核对完整美国仓库地址、单元与邮编。',
+      reviewBook: '只添加勾选的仓库，用于分流提示。', duplicate: '已在地址簿中', replace: '替换仓库', pick: '请勾选一个或多个仓库。',
     },
   };
 
@@ -662,7 +668,8 @@
     PLACE: 'PL', TERRACE: 'TER', PLAZA: 'PLZ', TRAIL: 'TRL', TURNPIKE: 'TPKE' };
   function receiverAddress(value) {
     if (typeof value !== 'string' || value.length > 220) return null;
-    const normalized = addressKey(value).replace(/\b[A-Z]+\b/g, word => receiverSuffix[word] || word);
+    const normalized = addressKey(value.replace(/[,，]\s*/g, ' ').replace(/[\u2010-\u2014]/g, '-'))
+      .replace(/\b[A-Z]+\b/g, word => receiverSuffix[word] || word);
     const match = /^(\d{1,7}[A-Z]? [A-Z0-9][A-Z0-9 '-]*? (?:RD|CIR|ST|AVE|WAY|BLVD|DR|LN|PL|PKWY|CT|HWY|TER|PLZ|TRL|TPKE|LOOP|PIKE)(?: (?:N|NE|E|SE|S|SW|W|NW))?)(?: UNIT ([A-Z0-9-]{1,16}))?(?: ([A-Z]{1,3}-?\d{3,8}))? ([A-Z][A-Z '-]* [A-Z]{2} \d{5})$/.exec(normalized);
     if (!match) return null;
     const [, street, unit, reference, city] = match;
@@ -672,10 +679,70 @@
       building: street + ' ' + city, unit, annotated: !!reference };
   }
 
+  // Only accept complete street-to-ZIP candidates. The user checks the list
+  // before saving. Never store the surrounding Deal, recipient or reference.
+  function warehouseCandidates(raw) {
+    if (typeof raw !== 'string' || raw.length > 100000 || /[\u202a-\u202e\u2066-\u2069]/.test(raw)) return [];
+    const parts = raw.split(/\bSHIP TO ADDRESS(?:ES)?(?:\s*[:：]|[ \t]*\r?\n)/i);
+    if (parts.length > 2) return [];
+    const lines = parts.at(-1).split(/[\r\n;；]+|\bcontent_copy\b/gi).map(line => text(line)
+      .replace(/^(?:[•●]\s*|\d+[.)]\s+|(?:street |shipping )?address\s*[:：]\s*)/i, '')).filter(Boolean);
+    const found = new Set();
+    for (let i = 0; i < lines.length; i++) {
+      if (/^(?:billing|personal|return|payment|profile|account|contact|recommended|related)\b/i.test(lines[i])) break;
+      if (!/^\d{1,7}[a-z]?\s/i.test(lines[i])) continue;
+      let candidate = '';
+      for (let j = i; j < Math.min(lines.length, i + 6); j++) {
+        if (j > i && /^\d{1,7}[a-z]?\s+\w/i.test(lines[j])) break;
+        candidate = text(candidate + ' ' + lines[j]);
+        if (candidate.length > 220) break;
+        const address = receiverAddress(candidate);
+        if (address) { found.add(address.full); i = j; break; }
+      }
+    }
+    return [...found];
+  }
+
+  const bookKey = receiverPrefix + 'book';
+  const digestPattern = /^\d{1,3}(?:\.\d{1,3}){31}$/;
+  function readBook() {
+    const rows = JSON.parse(localStorage.getItem(bookKey) ?? '[]');
+    if (!Array.isArray(rows) || rows.some(row => typeof row?.full !== 'string' || typeof row.building !== 'string' ||
+        Object.keys(row).length !== 3 || !digestPattern.test(row.full) || !digestPattern.test(row.building) ||
+        !receiverSites.includes(row.site))) throw Error();
+    return rows;
+  }
+  const bookNumber = id => '#' + id.full.split('.').slice(0, 4)
+    .map(byte => Number(byte).toString(16).padStart(2, '0')).join('').toUpperCase();
+  function notifyReceiverChange() {
+    if (window.dispatchEvent) window.dispatchEvent(new Event(receiverChanged));
+    else refreshReceivers();
+  }
+
+  const modBookKey = 'amazontrack-mod-warehouse-v1';
+  const modBook = {
+    fixed: true,
+    hint: '所选地址只用于 Amazon 分流提示。不会改动 Locations 快照、收货或报单。',
+    read() {
+      const rows = GM_getValue(modBookKey, []) ?? [];
+      if (!Array.isArray(rows) || rows.some(r => r?.site !== 'MOD' ||
+          !r.address || receiverAddress(r.address)?.full !== r.address)) throw Error();
+      return rows;
+    },
+    entry: address => ({ address, site: 'MOD' }),
+    save: rows => GM_setValue(modBookKey, rows),
+  };
+  function modAddresses(locations) {
+    const rows = Array.isArray(locations) ? locations : [];
+    return unique([...rows.map(r => receiverAddress(r?.key)?.full), ...modBook.read().map(r => r.address)]);
+  }
   function receiverRules(locations) {
     const known = new Map();
-    for (const row of Array.isArray(locations) ? locations : []) {
-      const a = receiverAddress(row?.key);
+    let addresses;
+    try { addresses = modAddresses(locations); }
+    catch (_) { return { warehouses: known, digests: new Map(), unavailable: true }; }
+    for (const value of addresses) {
+      const a = receiverAddress(value);
       if (!a) continue;
       if (!known.has(a.building)) known.set(a.building, new Set());
       known.get(a.building).add(a.full);
@@ -694,20 +761,23 @@
     const mod = known.warehouses.get(address.building);
     const synced = !!mod?.has(address.full);
     try {
-      if (!id) throw Error();
+      if (!id || known.unavailable) throw Error();
       const raw = localStorage.getItem(id.key);
       const choices = raw === null ? {} : JSON.parse(raw);
       if (!choices || typeof choices !== 'object' || Array.isArray(choices) ||
-          Object.entries(choices).some(([k, v]) => !/^\d{1,3}(?:\.\d{1,3}){31}$/.test(k) ||
+          Object.entries(choices).some(([k, v]) => !digestPattern.test(k) ||
             !(receiverSites.includes(v) || v === 'shared'))) throw Error();
       const manual = choices[id.full];
-      const noUnit = choices[id.building] || mod?.has(address.building);
+      const neighbors = readBook().filter(row => row.building === id.building);
+      const matches = neighbors.filter(row => row.full === id.full);
+      const noUnit = choices[id.building] || mod?.has(address.building) || neighbors.some(row => row.full === id.building);
       const hasUnits = Object.keys(choices).some(k => k !== id.building) ||
-        (mod && (mod.size > 1 || !mod.has(address.building)));
+        neighbors.some(row => row.full !== id.building) || (mod && (mod.size > 1 || !mod.has(address.building)));
       const mixed = (noUnit && (address.unit || hasUnits)) || (!address.unit && hasUnits);
-      const shared = manual === 'shared' || (synced && manual && manual !== 'MOD');
-      const reason = mixed ? 'unit' : shared ? 'shared' : '';
-      return { raw, choices, manual, synced, reason, site: reason ? '' : synced ? 'MOD' : manual };
+      const sites = unique([manual, synced && 'MOD', ...matches.map(row => row.site)]);
+      const reason = mixed ? 'unit' : manual === 'shared' || sites.length > 1 ? 'shared' : '';
+      return { raw, choices, manual, synced, reason, site: reason ? '' : sites[0],
+        number: matches.length ? bookNumber(id) : '' };
     } catch (_) {
       return { reason: 'unavailable' };
     }
@@ -717,11 +787,11 @@
   const receiverViews = new WeakMap();
   function refreshReceivers() {
     for (const parent of receiverPanels()) {
-      for (const view of parent?.querySelectorAll('[data-receiver]') || []) receiverViews.get(view)?.();
+      for (const view of parent?.querySelectorAll('[data-receiver], [data-parcel]') || []) receiverViews.get(view)?.();
     }
   }
 
-  function receiverBadge(destination, known) {
+  function receiverBadge(destination, known, update) {
     const words = receiverWords(), address = receiverAddress(destination);
     const view = document.createElement('span');
     view.dataset.receiver = '';
@@ -754,6 +824,7 @@
     known.digests.get(address.full).then(id => {
       const paint = () => {
         const state = receiverState(address, id, known);
+        update?.(state);
         view.replaceChildren();
         if (state.reason === 'unavailable') { review(state.reason); return; }
         if (state.reason) review(state.reason);
@@ -779,20 +850,286 @@
                 if (localStorage.getItem(id.key) !== updated) throw Error();
               } catch (_) { paint(); window.alert(words.failed); return; }
               // Storage events only fire in other tabs. No address data in this event.
-              if (window.dispatchEvent) window.dispatchEvent(new Event(receiverChanged));
-              else refreshReceivers();
+              notifyReceiverChange();
             });
           }
         });
         toggle.setAttribute('aria-expanded', 'false');
         toggle.title = (state.synced ? words.warehouse : words.local) + ' · ' + words.hint;
         if (state.reason === 'unit' && !state.manual) toggle.remove();
+        if (state.number) view.append(state.number);
         if (state.site && address.annotated) view.append(words.reference);
       };
       receiverViews.set(view, paint);
       paint();
     });
     return view;
+  }
+
+  function platformNode(parent, tag, label) {
+    const node = document.createElement(tag);
+    if (label != null) node.textContent = label;
+    if (tag === 'button') node.type = 'button';
+    if (tag === 'button' || tag === 'select')
+      Object.assign(node.style, { font: 'inherit', cursor: 'pointer', padding: '4px 7px', color: '#075e56',
+        background: 'white', border: '1px solid #afcbc8', borderRadius: '6px', margin: '2px' });
+    parent.append(node);
+    return node;
+  }
+  function platformSelect(parent, label, value) {
+    const select = platformNode(parent, 'select');
+    select.setAttribute('aria-label', label);
+    if (value === '') platformNode(select, 'option', label).value = '';
+    for (const name of receiverSites) platformNode(select, 'option', name).value = name;
+    if (value) select.value = value;
+    return select;
+  }
+
+  const amazonBook = {
+    read: readBook,
+    async entry(value, site) {
+      const id = await receiverId(receiverAddress(value));
+      if (!id) throw Error();
+      return { building: id.building, full: id.full, site };
+    },
+    save(rows) {
+      localStorage.setItem(bookKey, JSON.stringify(rows));
+      notifyReceiverChange();
+    },
+  };
+  function showWarehouseBook(box, store = amazonBook, source, message = '', readPage = false) {
+    const words = receiverWords();
+    box.replaceChildren();
+    let rows;
+    try { rows = store.read(); } catch (_) { box.textContent = words.unavailable; return; }
+    const name = row => row.address || bookNumber(row);
+    const status = platformNode(box, 'div', message);
+    status.setAttribute('role', 'status');
+    platformNode(box, 'small', store.hint || words.rules);
+    const edit = platformNode(box, 'div');
+    const site = platformSelect(edit, words.title, 'MOD');
+    site.hidden = !!store.fixed;
+    const input = platformNode(edit, 'textarea');
+    input.placeholder = words.paste;
+    input.setAttribute('aria-label', words.paste);
+    input.rows = 3;
+    input.autocomplete = 'off';
+    input.spellcheck = false;
+    input.maxLength = 100000;
+    Object.assign(input.style, { display: 'block', width: '100%', boxSizing: 'border-box', margin: '5px 0', font: 'inherit' });
+    const options = platformNode(edit, 'div');
+    let editing = null, picks = [], snapshot;
+    function button(parent, label, handler) {
+      const b = platformNode(parent, 'button', label);
+      b.onclick = async event => {
+        if (!event.isTrusted || b.disabled) return;
+        b.disabled = true;
+        try { await handler(); }
+        catch (_) { status.textContent = words.failed; }
+        finally { b.disabled = false; }
+      };
+      return b;
+    }
+    const refresh = () => showWarehouseBook(box, store, source);
+    function save(next) {
+      // A stale editor must never overwrite another tab's results.
+      if (JSON.stringify(store.read()) !== JSON.stringify(rows)) { status.textContent = words.stale; return; }
+      store.save(next);
+      if (JSON.stringify(store.read()) !== JSON.stringify(next)) throw Error();
+      showWarehouseBook(box, store, source, words.saved);
+    }
+    function preview(values, original) {
+      snapshot = original;
+      options.replaceChildren();
+      status.textContent = values.length ? words.reviewBook : words.invalid;
+      picks = values.map(value => {
+        const line = platformNode(options, 'label');
+        line.style.display = 'block';
+        const check = platformNode(line, 'input');
+        check.type = 'checkbox';
+        check.checked = values.length === 1 && !original;
+        line.append(' ' + value);
+        return { check, value };
+      });
+    }
+    input.oninput = () => { picks = []; snapshot = null; options.replaceChildren(); };
+    function readSource() {
+      try {
+        const values = source.read();
+        input.value = '';
+        site.value = 'MOD';
+        preview(values, JSON.stringify(values));
+        if (!values.length) status.textContent = source.empty;
+      } catch (error) { status.textContent = error.message || words.unavailable; }
+    }
+    button(edit, source.title, readSource);
+    if (readPage) readSource();
+    button(edit, words.select, () => preview(warehouseCandidates(input.value)));
+    button(edit, words.save, async () => {
+      if (input.value.trim() && !picks.length) { preview(warehouseCandidates(input.value)); return; }
+      const values = picks.filter(p => p.check.checked).map(p => p.value);
+      const platform = site.value;
+      if (!receiverSites.includes(platform) || (store.fixed && platform !== 'MOD')) throw Error();
+      if ((!values.length && (!editing || picks.length)) || (editing && values.length > 1)) {
+        status.textContent = words.pick;
+        return;
+      }
+      const row = editing;
+      const changes = values.length ? await Promise.all(values.map(v => store.entry(v, platform))) : [{ ...row, site: platform }];
+      const next = rows.filter(r => r !== row);
+      const fresh = changes.filter(r => !next.some(w => w.site === r.site &&
+        (w.address ? w.address === r.address : w.full === r.full)));
+      if (!fresh.length) { status.textContent = words.duplicate; return; }
+      if (!window.confirm((row ? words.replace + ' ' + name(row) : words.reviewBook) + '\n' + platform + '\n' +
+          fresh.map(name).join('\n'))) return;
+      if (snapshot && JSON.stringify(source.read()) !== snapshot) { status.textContent = words.stale; return; }
+      save([...next, ...fresh]);
+    });
+    button(edit, words.cancel, refresh);
+    for (const row of rows) {
+      const line = platformNode(box, 'div', row.site + ' · ' + name(row) + ' ');
+      button(line, words.edit, () => {
+        editing = row;
+        site.value = row.site;
+        input.value = row.address || '';
+        input.oninput();
+        status.textContent = words.replace + ' ' + name(row);
+        input.focus?.();
+      });
+      button(line, words.remove, () => {
+        if (window.confirm(words.remove + ' ' + row.site + ' · ' + name(row) + '?')) save(rows.filter(r => r !== row));
+      });
+    }
+  }
+
+  function parcelTools(parent, known, { selected = () => true, filter = '', changed = () => {} } = {}) {
+    const words = receiverWords(), entries = [];
+    const owner = amazonAccount(), url = location.href;
+    const current = () => owner === amazonAccount() && url === location.href && !amazonRestricted(document);
+    const menu = platformSelect(parent, words.all, '');
+    menu.dataset.platformFilter = '';
+    platformNode(menu, 'option', words.none).value = 'none';
+    if (filter) menu.value = filter;
+    const feedback = platformNode(parent, 'small');
+    feedback.setAttribute('aria-live', 'polite');
+    let copyButton, handoff;
+    const hidden = entry => !!menu.value && (entry.site || 'none') !== menu.value;
+    function applyFilter() {
+      const site = menu.value;
+      for (const entry of entries) entry.target.hidden = hidden(entry);
+      if (receiverSites.includes(site) && entries.some(entry => entry.tracking)) {
+        if (!copyButton) {
+          copyButton = platformNode(parent, 'button', words.copy);
+          copyButton.onclick = copyPlatform;
+          handoff = platformNode(parent, 'button', words.handoff);
+          handoff.onclick = event => copyPlatform(event, true);
+        }
+        copyButton.textContent = words.copy + ' · ' + site;
+      } else if (copyButton) {
+        copyButton.remove();
+        handoff.remove();
+        copyButton = handoff = null;
+      }
+      changed(site);
+    }
+    menu.onchange = () => { feedback.textContent = ''; applyFilter(); };
+
+    async function copyPlatform(event, workbench = false) {
+      const site = menu.value;
+      if (!event.isTrusted || !receiverSites.includes(site)) return;
+      if (!current()) { feedback.textContent = words.stale; return; }
+      const before = entries.filter(e => e.site === site && e.tracking && selected(e.tracking));
+      let held;
+      try { held = platformHolds(known, before); } catch (_) { /* No trustworthy history. */ }
+      if (!held) { feedback.textContent = words.unavailable; return; }
+      refreshReceivers();
+      const ids = unique(before.filter(e => e.site === site && !e.blocked && !held.has(e.tracking)).map(e => e.tracking));
+      if (!ids.length) { feedback.textContent = words.noCopy; return; }
+      try {
+        // Human-readable heading for desktop intake. Bare carrier numbers
+        // remain a separate action for the platform's own tracking field.
+        await navigator.clipboard.writeText((workbench ? site + '\n' : '') + ids.join('\n'));
+        feedback.textContent = words.copied + ' ' + ids.length +
+          (before.length > ids.length ? ' · ' + words.skipped + ' ' + (before.length - ids.length) : '');
+      } catch (_) { feedback.textContent = words.copyError; }
+    }
+
+    function add(target, cell, row) {
+      const tracking = normalizeTracking(row.tracking);
+      const group = row.group || (row.order && row.items?.length && row.copy &&
+        [row.order, previewGroup(row), row.copy]);
+      const identity = tracking ? ['tracking', tracking, unique(row.orders || []).sort()] : group;
+      const entry = { target, tracking, row };
+      entries.push(entry);
+      const held = row.destination === null || row.review || row.itemConflict || row.associationHold ||
+        row.orderConfidence === '待复核' || row.detail?.conflict || submissionHold(row);
+      let state = {}, key, groupKeys, saved;
+      const label = tracking ? words.parcel : words.group;
+      const selector = platformSelect(cell, label, '');
+      selector.dataset.parcel = '';
+      selector.disabled = true;
+      const summary = platformNode(cell, 'small');
+      function paint() {
+        const read = k => {
+          const choice = localStorage.getItem(k);
+          if (choice !== null && !receiverSites.includes(choice)) throw Error();
+          return choice || '';
+        };
+        entry.site = '';
+        entry.blocked = true;
+        selector.disabled = true;
+        try {
+          if (!key) throw Error();
+          saved = read(key);
+          const groups = groupKeys.map(read);
+          const inherited = !saved && groups.some(Boolean) && groups.every(v => v === groups[0]) ? groups[0] : '';
+          const conflict = !saved && !inherited && groups.some(Boolean);
+          selector.disabled = false;
+          selector.firstElementChild.textContent = saved ? words.reset : label;
+          selector.value = saved;
+          entry.site = saved || inherited || (!conflict && state.site) || '';
+          entry.blocked = held || conflict || state.reason === 'unavailable' ||
+            (!!inherited && (state.reason || (state.site && state.site !== inherited)));
+          const choice = saved ? words.assigned : inherited ? words.fromGroup + ' · ' + inherited : '';
+          summary.textContent = [choice, (conflict || (choice && entry.blocked)) && words.check].filter(Boolean).join(' · ');
+        } catch (_) {
+          if (selector.value) selector.value = '';
+          summary.textContent = words.unavailable;
+        }
+        if (menu.value && target.hidden !== hidden(entry)) {
+          target.hidden = hidden(entry);
+          changed(menu.value);
+        }
+      }
+      selector.onchange = event => {
+        const site = selector.value;
+        if (!event.isTrusted || selector.disabled || (site && !receiverSites.includes(site))) { paint(); return; }
+        try {
+          if (!current() || localStorage.getItem(key) !== (saved || null)) { paint(); window.alert(words.stale); return; }
+          if (site) localStorage.setItem(key, site);
+          else localStorage.removeItem(key);
+          if (localStorage.getItem(key) !== (site || null)) throw Error();
+        } catch (_) { paint(); window.alert(words.failed); return; }
+        feedback.textContent = '';
+        notifyReceiverChange();
+      };
+      // A delivery group is only a hint once a number is issued. Never write
+      // inferred assignments back or let them affect the original package.
+      const groups = tracking ? row.groupHints || [] : [];
+      if (identity) Promise.all([identity, ...groups].map(id => amazonDigest([receiverPrefix, 'parcel', id])))
+        .then(ids => {
+          if (ids.every(Boolean)) [key, ...groupKeys] = ids.map(id => receiverPrefix + 'parcel:' + id);
+          receiverViews.set(selector, paint);
+          paint();
+        });
+      else selector.remove();
+      if (!row.hideAddress) cell.append(' ', receiverBadge(row.destination, known, value => {
+        state = value;
+        if (key) paint();
+      }));
+      if (menu.value) target.hidden = true;
+    }
+    return { add, applyFilter, menu };
   }
 
   function receiverConsensus(values) {
@@ -876,9 +1213,10 @@
     i => JSON.stringify([i.asin, i.name, i.quantity]),
   ).sort());
 
-  function receiverPreview(payload) {
+  function receiverPreview(payload, rows) {
     const orders = receiverIndex(payload.pending);
-    return [...orders].map(([id, destination]) => ({ line: '…' + id.slice(-7), destination }));
+    return rows.map(row => ({ line: '…' + row.order.slice(-7), destination: orders.get(row.order),
+      groupChoices: row.groups.map(g => g.groupKey) }));
   }
 
   const receiverWords = () => receiverCopy['zh-CN'];
@@ -1038,7 +1376,7 @@
       const links = [...header.querySelectorAll('a[href*="order-details"]')];
       const url = links.length === 1 && absoluteUrl(links[0].href);
       if (!sameOrderDetails(url, order) || orders.has(order)) return null;
-      const groups = [], seen = new Set();
+      const groups = [], seen = new Set(), occurrences = new Map();
       for (const box of card.querySelectorAll('.delivery-box')) {
         const status = text(box.querySelector('.yohtmlc-shipment-status-primaryText')?.innerText);
         const upcoming = /^(?:Arriving|Arrives|Ordered|Not yet shipped|Preparing for shipment|Delivery date pending)\b/i.test(status);
@@ -1069,16 +1407,21 @@
           return { name: name.length <= 1024 ? name : '', asin: asinFromElement(a),
             quantity: Number.isSafeInteger(n) && n > 0 ? n : null, price: null };
         });
+        const groupId = link && recentTracker(link, order) && trackerGroup(absoluteUrl(link));
+        const itemKey = previewGroup({ items });
+        const occurrence = (occurrences.get(itemKey) || 0) + 1;
+        occurrences.set(itemKey, occurrence);
+        const groupKey = groupId ? [order, groupId] : [order, itemKey, occurrence];
         if (forTracking) {
           // Counts describe the order card, never the carrier's contents or the warehouse receipt.
           const total = items.length && items.every(i => i.asin && i.name && i.quantity) &&
             items.reduce((sum, item) => sum + item.quantity, 0);
-          groups.push({ trackingUrl: link, progress: groupProgress(status), destination: shippingAddress(box, null),
+          groups.push({ groupKey, trackingUrl: link, progress: groupProgress(status), destination: shippingAddress(box, null),
             units: Number.isSafeInteger(total) && total > 0 ? total : null });
           continue;
         }
         if (!items.length || items.some(i => !i.asin || !i.name)) return null;
-        groups.push({ items, destination: shippingAddress(box, null) });
+        groups.push({ groupKey, items, destination: shippingAddress(box, null) });
       }
       if (groups.length) orders.set(order, forTracking ? { order, date, groups,
         destination: shippingAddress(groups.some(g => g.destination !== '') ? header : card, null) } :
@@ -1163,7 +1506,9 @@
         holdLabel(held, tracking, labels));
     }
     const destination = receiverDestination([result], context.orders, context.packs);
-    lines.push({ line: lines.pop(), destination });
+    const group = [order, trackerGroup(url)];
+    lines.push({ line: lines.pop(), destination, tracking, orders: ids, group, groupHints: [group],
+      review: detail?.conflict || conflictingProgress(progress, detail?.stage) });
     return { lines, known: context.known };
   }
 
@@ -1172,19 +1517,36 @@
   function renderTrackingLines(element, value) {
     element.textContent = '';
     const lines = typeof value === 'string' ? [value] : value.lines;
-    for (const [index, entry] of lines.entries()) {
-      if (index) element.append('\n');
-      const line = typeof entry === 'string' ? entry : entry.line;
+    let actions;
+    if (lines.some(entry => typeof entry !== 'string')) {
+      const controls = platformNode(element, 'div');
+      actions = parcelTools(controls, value.known);
+      actions.menu.hidden = lines.some(entry => entry.groupChoices);
+    }
+    function write(target, line) {
       for (const [i, part] of line.split(/(第 [1-9]\/[1-9] 步|Step [1-9]\/[1-9])/g).entries()) {
-        if (i % 2 === 0) element.append(part);
-        else {
-          const span = document.createElement('span');
-          span.style.whiteSpace = 'nowrap';
-          span.textContent = part;
-          element.append(span);
-        }
+        if (i % 2 === 0) target.append(part);
+        else platformNode(target, 'span', part).style.whiteSpace = 'nowrap';
       }
-      if (typeof entry !== 'string') element.append(' · ', receiverBadge(entry.destination, value.known));
+    }
+    for (const [index, entry] of lines.entries()) {
+      if (typeof entry === 'string') {
+        if (index) element.append('\n');
+        write(element, entry);
+        continue;
+      }
+      const line = platformNode(element, 'span');
+      if (index) line.append('\n');
+      write(line, entry.line);
+      line.append(' · ');
+      if (entry.groupChoices) {
+        line.append(receiverBadge(entry.destination, value.known));
+        entry.groupChoices.forEach((group, i) => {
+          const slot = platformNode(line, 'span', ' / ' + (i + 1) + ' ');
+          actions.add(slot, slot, { group, hideAddress: true });
+        });
+      } else actions.add(line, line, entry);
+      for (const detail of entry.details || []) write(line, '\n' + detail);
     }
   }
 
@@ -1252,7 +1614,7 @@
       if (JSON.stringify(recentOrders(true)) !== expected) throw new AmazonReadStop();
     };
     const jobs = rows.flatMap(row => row.groups.map((group, i) => ({
-      order: row.order, url: group.trackingUrl, progress: group.progress, units: group.units,
+      order: row.order, group: group.groupKey, url: group.trackingUrl, progress: group.progress, units: group.units,
       label: '…' + row.order.slice(-7) + ' / ' + (i + 1),
     })));
     const seen = new Set();
@@ -1270,7 +1632,7 @@
     const line = (job, issue, detail) => job.label + ' · ' + units(job.units) + ' · ' +
       progressText(job.progress, labels, issue, detail);
     const waiting = (job, result, addresses, packs) => ({
-      line: line(job, result.issue, result.detail),
+      line: line(job, result.issue, result.detail), group: job.group,
       destination: result.issue === 'noLink' ? addresses.get(job.order) :
         receiverDestination([result], addresses, packs),
     });
@@ -1337,7 +1699,9 @@
       const rows = groups.map(({ job, detail }) => line(job, null, conflict ? { conflict: true } : detail));
       const headline = number + ' · ' + labels.check + ' · ' + state + (groups.length > 1 ? ' · ' + labels.merged : '');
       const destination = receiverDestination(groups.map(g => g.result), addresses, packs);
-      return [{ line: headline, destination }, ...rows];
+      const associations = unique(groups.map(g => [...g.result.ids].sort().join(',')));
+      return { line: headline, tracking: number, destination, orders: unique(groups.flatMap(g => g.result.ids)),
+        groupHints: groups.map(g => g.job.group), review: conflict || associations.length > 1, details: rows };
     });
     const tally = (name, group) => {
       const count = group.every(job => job.units) && group.reduce((sum, job) => sum + job.units, 0);
@@ -1346,7 +1710,7 @@
     const totals = tally(labels.numbered, jobs.filter((_, i) => !results[i].issue)) + '  |  ' +
       tally(labels.waiting, jobs.filter((_, i) => results[i].issue));
     return { lines: [info + (reuse ? labels.cached : ''), totals, labels.receipt, labels.notice,
-      receiverWords().hint, ...packages.flat(), ...lines], known };
+      receiverWords().hint, ...packages, ...lines], known };
   }
 
   async function previewOrders(rows, source) {
@@ -1438,11 +1802,22 @@
       return '地址待确认';
     return '与仓库不符';
   }
+  function locationHeader(raw) {
+    const title = text(raw).toUpperCase();
+    if (/^(?:STREET(?: ADDRESS)?|ADDRESS(?: LINE)? ?1)$/.test(title)) return 'ADDRESS';
+    if (/^ADDRESS(?: LINE)? ?2$/.test(title)) return 'ADDRESS2';
+    if (/^(?:APT\.?|SUITE|STE|UNIT)(?:\s*\/\s*(?:SUITE|UNIT|APT\.?))?$/.test(title)) return 'APT';
+    if (/^(?:ZIP\s*CODE|POSTAL CODE)$/.test(title)) return 'ZIP';
+    return title;
+  }
+  function locationAddress(r) {
+    const apt = text(r.APT);
+    const unit = !apt || /^N\/A$/i.test(apt) ? '' : /^(?:(?:APT|SUITE|STE|UNIT)\b|#)/i.test(apt) ? apt : 'UNIT ' + apt;
+    return [r.ADDRESS, r.ADDRESS2, unit, r.CITY, r.STATE, r.ZIP, r.COUNTRY]
+      .filter(v => v && !/^N\/A$/i.test(v)).join(' ');
+  }
   function warehouse(r, id) {
-    const street = [r.ADDRESS, r.ADDRESS2, r.APT && r.APT !== 'N/A' ? 'UNIT ' + r.APT : '']
-      .filter((v) => v && v !== 'N/A')
-      .join(' ');
-    const key = addressKey([street, r.CITY, r.STATE, r.ZIP, r.COUNTRY].join(' '));
+    const key = addressKey(locationAddress(r));
     if (
       !key ||
       !r.CITY ||
@@ -1454,6 +1829,105 @@
       fail('仓库地址不完整，请核对 Locations');
     return { id, key };
   }
+  // A Deal or a partial Locations view can supply suggestions, never a
+  // replacement for the complete, paginated Locations snapshot.
+  function visibleModNode(node) {
+    // Angular Material keeps inactive tabs laid out off screen.
+    if (!node?.closest) return true;
+    if (node.closest('md-tab-content:not(.md-active),[hidden],[inert],[aria-hidden="true"],.ng-hide') ||
+        (node.getClientRects && !node.getClientRects().length)) return false;
+    const style = getComputedStyle(node);
+    return style.display !== 'none' && style.opacity !== '0' && !/^(?:hidden|collapse)$/.test(style.visibility);
+  }
+  function locationSuggestions() {
+    const found = new Set();
+    for (const table of document.querySelectorAll('table')) {
+      if (!table.offsetWidth || !table.rows?.length || !visibleModNode(table)) continue;
+      const titles = Array.from(table.rows[0].cells, c => locationHeader(c.innerText));
+      const fields = ['ADDRESS', 'ADDRESS2', 'APT', 'CITY', 'STATE', 'ZIP', 'COUNTRY'];
+      if (!titles.includes('ADDRESS') || fields.some(k => titles.indexOf(k) !== titles.lastIndexOf(k)) ||
+          titles.some(k => /ADDRESS|SUITE|APT|UNIT|BLDG|BUILDING|FLOOR|ROOM/.test(k) && !fields.includes(k))) continue;
+      for (const row of Array.from(table.rows).slice(1)) {
+        if (row.cells.length !== titles.length || row.offsetWidth === 0) continue;
+        const values = Object.fromEntries(fields.filter(k => titles.includes(k))
+          .map(k => [k, text(row.cells[titles.indexOf(k)].innerText)]));
+        if (values.COUNTRY && !/^(?:United States(?: of America)?|USA|US)$/i.test(values.COUNTRY)) continue;
+        const address = receiverAddress(locationAddress(values));
+        if (address) found.add(address.full);
+      }
+    }
+    return [...found];
+  }
+
+  function cardWarehouses(card) {
+    const contents = [...card.querySelectorAll('md-card-content')].filter(node =>
+      node.closest('md-card') === card && visibleModNode(node));
+    if (contents.length !== 1) return [];
+    const content = contents[0];
+    const headings = [...content.querySelectorAll('b,strong')].filter(node =>
+      node.closest('md-card') === card && !node.closest('form,aside,dialog,md-dialog,[role="dialog"]') &&
+      visibleModNode(node) && /^SHIP TO ADDRESS(?:ES)?\s*[:：]?$/i.test(text(node.innerText)));
+    if (headings.length !== 1 || !headings[0].parentElement.matches('div')) return [];
+    const result = [];
+    for (let row = headings[0].nextElementSibling; row; row = row.nextElementSibling) {
+      if (!visibleModNode(row)) continue;
+      if (!row.matches('div') || row.querySelector('b,strong,form,input,textarea,select,md-card,aside,dialog')) break;
+      const links = [...row.querySelectorAll('a')].filter(visibleModNode);
+      const raw = links.length === 1 ? links[0].innerText : !row.childElementCount ? row.innerText : '';
+      const address = receiverAddress(text(raw));
+      if (!address) break;
+      result.push(address.full);
+    }
+    return result;
+  }
+
+  function dealWarehouses(root) {
+    const skip = 'script,style,template,noscript,input,textarea,select,[contenteditable],header,footer,nav,form,' +
+      'aside,dialog,[role="dialog"],[role="form"],button,md-button,[role="navigation"],[role="complementary"],' +
+      'md-tab-content:not(.md-active),[hidden],[inert],[aria-hidden="true"],.ng-hide';
+    let content = '', section, finished = false;
+    function visit(node) {
+      if (finished || content.length > 100000) return;
+      if (node.nodeType === 3) {
+        content += node.data;
+        return;
+      }
+      if (node.nodeType !== 1 || node.matches(skip) || /\b(?:recommendations?|related|profile|billing|account|personal address)\b/i
+          .test([node.id, node.className, node.getAttribute('aria-label')].join(' ').replace(/[_-]/g, ' '))) return;
+      const style = getComputedStyle(node);
+      if (style.display === 'none' || style.opacity === '0' || /^(?:hidden|collapse)$/.test(style.visibility)) return;
+      const block = node.matches('br,p,div,li,tr,td,th,section,article,main,h1,h2,h3,h4,h5,h6,hr') ||
+        /^(?:block|flex|grid|table-row|table-cell|list-item)$/.test(style.display);
+      if (block) content += '\n';
+      const start = content.length;
+      for (const child of node.childNodes) visit(child);
+      if (block) content += '\n';
+      if (!section && /\bSHIP TO ADDRESS(?:ES)?(?:\s*[:：]|[ \t]*\r?\n)/i.test(content.slice(start)))
+        section = node.closest('section,article,[role="region"]');
+      if (section === node) finished = true;
+    }
+    visit(root);
+    if (!/\bSHIP TO ADDRESS(?:ES)?(?:\s*[:：]|[ \t]*\r?\n)/i.test(content)) return [];
+    return warehouseCandidates(content);
+  }
+  function currentWarehouses() {
+    checkModRead();
+    const detail = /^\/p\/it@deals\/_arg\/[^/]+(?:\/_version\/[\w.+=-]+)?\/?$/.test(location.pathname);
+    if (detail || /^\/p\/it@deals(?:\/_fast\/\d+)?(?:\/_version\/[\w.+=-]+)?\/?$/.test(location.pathname)) {
+      const selector = '.pf-deal-card md-card.pf-deal-surface';
+      const cards = [...document.querySelectorAll((detail ? '' : 'md-tab-content.md-active ') + selector)]
+        .filter(visibleModNode);
+      if (cards.length) return unique(cards.flatMap(cardWarehouses));
+      if (detail) {
+        if (document.querySelector(selector)) return [];
+        return dealWarehouses(document.querySelector('main,[role="main"]') || document.body);
+      }
+    }
+    if (/^\/p\/it@(?:deals|locations|deals-locations)(?:\/|$)/.test(location.pathname))
+      return locationSuggestions();
+    return [];
+  }
+
   function validatePack(p, pending = false) {
     if (
       !validAlias(p.source) ||
@@ -1948,11 +2422,12 @@
     recentMod = new WeakMap();
     if (modRead) modRead.stop ||= reason;
   }
+  const modAccessPage = /\/(?:log[-_]?in|sign[-_]?in|log[-_]?out|home|auth|captcha|challenge|checkpoint)(?:\/|$)/i;
   function checkModRead() {
     if (modRead?.stop) fail(modRead.stop);
     const path = typeof location === 'undefined' ? '' : location.pathname || '';
     if (document.hidden) fail('页面已转入后台，已停止读取');
-    if (/\/(?:log[-_]?in|sign[-_]?in|log[-_]?out|home|auth|captcha|challenge|checkpoint)(?:\/|$)/i.test(path))
+    if (modAccessPage.test(path))
       fail('登录状态已变或需要人工验证，请先回原站处理');
     if (modRead && modRead.scope !== modScope()) fail('页面已切换，请重新核实同步范围');
     // A receipt price or a GROUP number can be 403, 429 or 503. Look for actual error headings.
@@ -2206,12 +2681,14 @@
               ];
     let result;
     for (const table of document.querySelectorAll('table')) {
-      if (!table.offsetWidth || !table.rows.length) continue;
-      const headers = Array.from(table.rows[0].cells, (c) => text(c.innerText).toUpperCase());
+      if (!table.offsetWidth || !table.rows.length || (kind === 'locations' && !visibleModNode(table))) continue;
+      const headers = Array.from(table.rows[0].cells, (c) => kind === 'locations' ?
+        locationHeader(c.innerText) : text(c.innerText).toUpperCase());
       if (!fields.every((k) => headers.includes(k))) continue;
       if (result || fields.some((k) => headers.indexOf(k) !== headers.lastIndexOf(k)))
         fail('当前有多个候选表格或重复列，无法确认读取范围');
-      const pagers = [...document.querySelectorAll('button[aria-label="Next"]')].filter((b) => b.offsetWidth);
+      const pagers = [...document.querySelectorAll('button[aria-label="Next"]')].filter(b =>
+        b.offsetWidth && (kind !== 'locations' || visibleModNode(b)));
       if (pagers.length > 1) fail('当前有多个分页控件，无法确认读取范围');
       const next = pagers[0];
       const m = next?.parentElement.innerText.match(/([\d,]+)\s*-\s*([\d,]+)\s+of\s+([\d,]+)/i);
@@ -2472,7 +2949,7 @@
   }
 
   // Browser UI and userscript storage
-  const VERSION = '1.3.15';
+  const VERSION = '1.3.16';
   // Keep the original @name, @namespace and storage keys for in-place updates.
   const assistantName = 'AmazonTrack 包裹与对账助手';
   const launcherName = assistantName + ' ' + VERSION;
@@ -2498,6 +2975,44 @@
     } catch (_) { return null; }
   }
   const KEY = 'mod-offline-v1';
+  function heldTracking(db) {
+    const marks = loadSubmissionState();
+    if (!marks) return null;
+    // Compare only tracking numbers already in this script's snapshot.
+    // A match blocks a candidate without exporting any MOD receipt fields.
+    const { exact: held, wrapped } = receiptHolds(db.lines || [], marks.submitted);
+    for (const pack of db.packs || []) {
+      if (submissionHold(pack)) {
+        held.add(normalizeTracking(pack.tracking));
+        suspectWrap(pack.tracking, wrapped);
+      }
+    }
+    for (const order of db.orders || []) {
+      held.add(normalizeTracking(order.tracking));
+      suspectWrap(order.tracking, wrapped);
+    }
+    return { exact: held, wrapped };
+  }
+  function platformHolds(known, entries) {
+    const db = load(), marks = heldTracking(db), latest = receiverRules(db.locations);
+    if (!marks || latest.unavailable) return null;
+    known.warehouses = latest.warehouses;
+    const held = new Set([...marks.exact, ...marks.wrapped]), saved = new Map();
+    for (const row of db.packs) {
+      const id = normalizeTracking(row.tracking);
+      if (row.review || saved.has(id)) held.add(id);
+      saved.set(id, row);
+    }
+    for (const { tracking, row } of entries) {
+      const current = saved.get(tracking);
+      if (row.source && (!current || row.source !== current.source || row.destination !== current.destination))
+        held.add(tracking);
+      if (current && (JSON.stringify([...(current.orders || [])].sort()) !== JSON.stringify([...(row.orders || [])].sort()) ||
+          (current.destination && row.destination && !compatibleDestination([current.destination, row.destination]))))
+        held.add(tracking);
+    }
+    return held;
+  }
   const load = () => GM_getValue(KEY, { packs: [], lines: [], orders: [], mapping: {} });
   const host = document.createElement('div');
   host.setAttribute('data-mod-reconcile-version', VERSION);
@@ -2521,15 +3036,16 @@
     .primary{background:#006b61;border-color:#006b61;color:white}
     ::slotted(button[hidden]){display:none!important}
     ::slotted(button){font:600 14px/1.5 system-ui;border:1px solid #006b61;border-radius:8px;background:#006b61;color:white;cursor:pointer}
-    ::slotted(button),#open,section{position:fixed;z-index:2147483645;box-shadow:0 10px 38px #123b4933}
-    ::slotted(button),#open{bottom:82px;right:18px;padding:11px 16px;max-width:calc(100vw - 36px)}
+    ::slotted(button),section{position:fixed;z-index:2147483645;box-shadow:0 10px 38px #123b4933}
+    ::slotted(button){bottom:82px;right:18px;padding:11px 16px;max-width:calc(100vw - 36px)}
     dialog{margin:auto;padding:0;border:0;border-radius:16px;width:min(1050px,96vw);max-width:96vw;max-height:90vh;color:inherit;font:inherit;background:white}
     dialog:modal{overscroll-behavior:contain;box-shadow:0 12px 46px #09243342}
     dialog::backdrop{background:#122b3c4d;overflow:hidden;overscroll-behavior:contain}
     dialog[open] section{position:static;width:100%;box-shadow:none;overscroll-behavior:contain}
     dialog:not([open]):not(.fallback){display:none}
     dialog.fallback{display:contents}
-    dialog header{position:sticky;top:-20px;z-index:1;padding:12px 0;background:#fff}
+    section[hidden]{display:none!important}
+    header{position:sticky;top:-20px;z-index:1;padding:12px 0;background:#fff}
     dialog nav input{min-width:0}
     button:focus-visible,::slotted(button:focus-visible){outline:3px solid #1677bd;outline-offset:3px}
     section{right:2vw;bottom:5vh;width:min(1050px,96vw);max-height:88vh;overflow:auto;background:#fff;border-radius:16px;border:1px solid #ccdce0;padding:20px}
@@ -2540,17 +3056,21 @@
     summary{display:grid;grid-template-columns:2fr 2fr 1.4fr 1fr;gap:8px;cursor:pointer}
     b{color:#925016}.ok{color:#007467}select{max-width:100%} input{max-width:100%}
     article{padding:10px 12px;background:#f6f9fa;margin:6px 0;border-radius:8px}
+    section[data-docked=true]{padding:14px}
+    section[data-docked=true] header{top:-14px!important}
+    section[data-docked=true] header small{display:none}
+    section[data-docked=true] summary{grid-template-columns:1fr 1fr}
+    section[data-docked=true] nav{gap:6px}
+    section[data-docked=true] nav :is(button,input,select){padding:5px 8px;font-size:13px}
+    section[data-docked=true] p{margin:6px 0}
     @media(max-width:650px){summary{grid-template-columns:1fr 1fr}}
   `,
   );
-  // Keep the private panel closed. Only the versioned launcher needs to be
-  // reachable as a native button on an Amazon order page.
-  const open = el(amazon ? host : root, 'button', amazon ? launcherName : 'MOD 对账', 'primary');
+  // Expose only the launcher on both sites. The ledger stays in the closed shadow root.
+  const open = el(host, 'button', amazon ? launcherName : 'MOD 对账', 'primary');
   open.type = 'button';
-  if (amazon) {
-    el(root, 'slot').name = 'launcher';
-    open.setAttribute('slot', 'launcher');
-  } else open.id = 'open';
+  el(root, 'slot').name = 'launcher';
+  open.setAttribute('slot', 'launcher');
   open.title = launcherName;
   // An old copy can be installed under another userscript entry. Never
   // detach that panel or touch its storage. Keep the current entry reachable.
@@ -2569,33 +3089,212 @@
   const header = el(panel, 'header');
   const heading = el(header, 'strong', amazon ? assistantName : 'MaxOutDeals · 收货对账');
   el(header, 'small', '本地数据 · v' + VERSION);
+  // Each script is installable on its own. Moving or folding only affects this
+  // window, never the scan, its selection, or the user's stored package data.
+  function floatingPanel(panel, parent, title, corner, modal = null, lang = () => 'zh-CN') {
+    const win = globalThis.window;
+    const bar = document.createElement('div');
+    const restore = document.createElement('button');
+    let folded = false, narrow = false, minimize, dock;
+    const original = { left: panel.style.left || '', top: panel.style.top || '', bottom: panel.style.bottom || '',
+      right: panel.style.right || '', width: panel.style.width || '', maxHeight: panel.style.maxHeight || '' };
+    Object.assign(bar.style, { position: 'fixed', ...corner, zIndex: '2147483646', display: 'none',
+      background: '#12504d', color: 'white', boxShadow: '0 4px 16px #102f3240', padding: '4px 8px',
+      borderRadius: '10px', alignItems: 'center', maxWidth: '92vw', font: '600 13px/1.5 system-ui,sans-serif' });
+    const grip = document.createElement('span');
+    grip.textContent = '⠿';
+    Object.assign(grip.style, { padding: '3px 8px', fontSize: '18px' });
+    restore.type = 'button';
+    Object.assign(restore.style, { background: 'transparent', color: 'white', padding: '6px', border: 'none',
+      cursor: 'pointer', font: 'inherit', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' });
+    bar.append(grip, restore);
+    parent.append(bar);
+
+    // Preserve the CSS anchor until a deliberate move. A transient resize or
+    // hiding a tab must not push the window to (6,6) or lose its last position.
+    const positions = new Map();
+    function place(node, x, y, remember = true) {
+      if (remember) positions.set(node, { x, y });
+      const r = node.getBoundingClientRect();
+      if (!r.width || !r.height || !win?.innerWidth || !win.innerHeight) return;
+      const limit = (v, end) => Math.max(6, Math.min(Math.round(v), end - 6)) + 'px';
+      Object.assign(node.style, { left: limit(x, win.innerWidth - r.width), top: limit(y, win.innerHeight - r.height),
+        right: 'auto', bottom: 'auto', margin: '0' });
+    }
+    const target = () => modal?.open ? modal : panel;
+    function clamp() {
+      const node = folded ? bar : target();
+      if (!node.getBoundingClientRect || (panel.hidden && !folded)) return;
+      const pos = positions.get(node);
+      if (pos) place(node, pos.x, pos.y, false);
+    }
+    function reset(node) {
+      positions.delete(node);
+      if (node === bar) Object.assign(bar.style, { top: '', bottom: '', right: '', left: '', ...corner });
+      else if (node === modal) Object.assign(node.style, { left: '', top: '', bottom: '', right: '', margin: '' });
+      else Object.assign(panel.style, { ...original, margin: '' });
+    }
+    const words = () => lang() === 'en'
+      ? ['Minimize', 'Restore', 'Dock right', 'Full size', 'Drag to move · Arrow keys to move · Home to reset']
+      : lang() === 'zh-TW' ? ['最小化', '還原', '靠邊', '展開', '拖曳移動 · 方向鍵微調 · Home 復位']
+        : ['最小化', '还原', '靠边', '展开', '拖动移动 · 方向键微调 · Home 复位'];
+    function move(handle, getNode) {
+      handle.tabIndex = 0;
+      handle.title = words()[4];
+      Object.assign(handle.style, { cursor: 'grab', touchAction: 'none', userSelect: 'none' });
+      let drag;
+      handle.onpointerdown = e => {
+        if (e.button !== 0 || e.isPrimary === false) return;
+        const node = getNode(), rect = node.getBoundingClientRect();
+        try { handle.setPointerCapture?.(e.pointerId); } catch (_) { return; }
+        drag = { id: e.pointerId, node, x: e.clientX - rect.left, y: e.clientY - rect.top };
+        handle.style.cursor = 'grabbing';
+        e.preventDefault();
+      };
+      handle.onpointermove = e => {
+        if (drag && drag.id === e.pointerId) place(drag.node, e.clientX - drag.x, e.clientY - drag.y);
+      };
+      handle.onpointerup = handle.onpointercancel = handle.onlostpointercapture = e => {
+        if (drag && drag.id === e.pointerId) { drag = null; handle.style.cursor = 'grab'; }
+      };
+      handle.onkeydown = e => {
+        const delta = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
+        if (!delta && e.key !== 'Home') return;
+        e.preventDefault();
+        e.stopPropagation();
+        const node = getNode(), r = node.getBoundingClientRect();
+        if (delta) place(node, r.left + delta[0] * 24, r.top + delta[1] * 24);
+        else if (node === panel && narrow) dock.click();
+        else reset(node);
+      };
+    }
+    move(grip, () => bar);
+    function reopen() {
+      if (modal?.showModal && !narrow && !modal.open) modal.showModal();
+      clamp();
+    }
+    restore.onclick = () => {
+      if (!folded) return;
+      folded = false;
+      bar.style.display = 'none';
+      panel.hidden = false;
+      reopen();
+      minimize.focus?.({ preventScroll: true });
+    };
+    function bind(header, heading, close) {
+      const labels = words();
+      move(heading, target);
+      // Empty header space also drags. Keep the buttons/selects interactive.
+      header.onpointerdown = e => { if (e.target === header) heading.onpointerdown(e); };
+      header.style.cursor = 'grab';
+      grip.title = labels[4];
+      restore.textContent = labels[1] + ' · ' + title();
+      restore.title = restore.textContent;
+      Object.assign(header.style, { display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '8px',
+        position: 'sticky', top: modal ? '-20px' : '-14px', left: '0', zIndex: '5', background: '#fff',
+        paddingBlock: '7px', borderBottom: '1px solid #dae5e6', marginBottom: '8px' });
+      Object.assign(heading.style, { marginRight: 'auto', flex: '1 1 155px', fontSize: '15px', paddingLeft: '18px',
+        backgroundImage: 'radial-gradient(#719397 1px, transparent 1.5px), radial-gradient(#719397 1px, transparent 1.5px)',
+        backgroundSize: '5px 5px', backgroundRepeat: 'repeat-y', backgroundPosition: 'left center, 5px center' });
+      function action(label) {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.textContent = label;
+        header.insertBefore(b, close);
+        return b;
+      }
+      dock = action(labels[narrow ? 3 : 2]);
+      minimize = action(labels[0]);
+      for (const b of [dock, minimize, close]) Object.assign(b.style, { cursor: 'pointer', borderRadius: '7px',
+        font: '500 13px/1.5 system-ui,sans-serif', border: '1px solid #c5d5d7', padding: '5px 9px',
+        background: '#fff', color: '#164942', whiteSpace: 'nowrap' });
+      dock.onclick = () => {
+        narrow = !narrow;
+        panel.dataset.docked = String(narrow);
+        if (narrow) {
+          positions.delete(panel);
+          if (modal?.open) modal.close();
+          modal?.classList.add('fallback');
+          Object.assign(panel.style, { left: 'auto', right: '10px', top: '10px', bottom: 'auto', margin: '0',
+            width: 'min(550px,94vw)', maxHeight: '76vh' });
+        } else {
+          reset(panel);
+          if (modal?.showModal) { modal.classList.remove('fallback'); reset(modal); }
+          reopen();
+        }
+        dock.textContent = labels[narrow ? 3 : 2];
+        dock.focus?.({ preventScroll: true });
+      };
+      minimize.onclick = () => {
+        folded = true;
+        panel.hidden = true;
+        if (modal?.open) modal.close();
+        bar.style.display = 'flex';
+        restore.focus?.({ preventScroll: true });
+      };
+    }
+    const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(clamp) : null;
+    observer?.observe(panel);
+    observer?.observe(bar);
+    win?.addEventListener?.('resize', clamp);
+    return {
+      bind, restore: restore.onclick, suspended: () => folded || narrow,
+      clear() {
+        panel.dataset.docked = 'false';
+        reset(panel);
+        if (modal) { reset(modal); modal.classList.remove('fallback'); }
+        if (dock) dock.textContent = words()[2];
+        folded = narrow = false;
+        bar.style.display = 'none';
+      },
+      dispose() { observer?.disconnect(); win?.removeEventListener?.('resize', clamp); bar.remove(); }
+    };
+  }
+
   const closePanel = el(header, 'button', '关闭');
+  const windowControls = floatingPanel(panel, root, () => heading.textContent,
+    { right: '18px', top: amazon ? '72px' : '18px' }, modal);
+  windowControls.bind(header, heading, closePanel);
   function endPanel() {
     if (modRead) stopModRead('已关闭面板，中止读取');
     dismissLatest?.();
     if (amazon && busy) stopAmazon();
     panel.hidden = true;
+    windowControls.clear();
     open.hidden = false;
     if (modal?.open) modal.close();
   }
   if (modal) {
     heading.id = 'package-assistant-title';
     modal.setAttribute('aria-labelledby', heading.id);
-    modal.onclose = () => { if (!modal.open && !panel.hidden) endPanel(); };
+    modal.onclose = () => { if (!modal.open && !panel.hidden && !windowControls.suspended()) endPanel(); };
     open.setAttribute('aria-haspopup', 'dialog');
   }
   closePanel.onclick = endPanel;
-  const initiallySeparate = separateLegacyPanel();
-  if ((!initiallySeparate || amazon) && typeof MutationObserver !== 'undefined') {
-    const observer = new MutationObserver(records => {
-      // A removed dialog can keep its open attribute after losing modal isolation.
-      if (amazon && !panel.hidden && (!host.isConnected ||
-          records.some(record => [...record.removedNodes].includes(host)))) endPanel();
-      if (amazon && !host.isConnected) document.body.append(host);
-      if (amazon && open.parentNode !== host) host.append(open);
-      if (host.id === legacyId && separateLegacyPanel() && !amazon) observer.disconnect();
-    });
-    observer.observe(document.body, { childList: true });
+  separateLegacyPanel();
+  function ensureLauncher(records = []) {
+    if (!document.body) return;
+    // A removed dialog can keep its open attribute after losing modal isolation.
+    if (amazon && (!panel.hidden || windowControls.suspended()) && (!host.isConnected ||
+        records.some(record => [...record.removedNodes].includes(host)))) endPanel();
+    if (!amazon && modAccessPage.test(location.pathname)) {
+      if (!panel.hidden || windowControls.suspended()) endPanel();
+      open.hidden = true;
+      return;
+    }
+    if (!amazon && panel.hidden && !windowControls.suspended()) open.hidden = false;
+    if (!host.isConnected) document.body.append(host);
+    if (open.parentNode !== host) host.append(open);
+    if (host.id === legacyId && records.some(record => record.target === document.body)) separateLegacyPanel();
+  }
+  if (!amazon) {
+    ensureLauncher();
+    for (const event of ['pageshow', 'popstate', 'hashchange'])
+      globalThis.addEventListener?.(event, () => ensureLauncher());
+  }
+  if (typeof MutationObserver !== 'undefined') {
+    const observer = new MutationObserver(ensureLauncher);
+    observer.observe(amazon ? document.body : document.documentElement, { childList: true, subtree: !amazon });
     if (amazon) observer.observe(host, { childList: true });
   }
   const tools = el(panel, 'nav'),
@@ -2655,6 +3354,37 @@
   function option(select, key, title) {
     el(select, 'option', title).value = key;
   }
+  const bookBox = document.createElement('div');
+  panel.insertBefore(bookBox, hint);
+  const bookButton = el(tools, 'button', amazon ? '仓库地址簿' : '从 Deal / Locations 选仓库');
+  bookBox.hidden = true;
+  function openWarehouseBook() {
+    bookBox.hidden = false;
+    bookButton.setAttribute('aria-expanded', 'true');
+    const path = location.pathname;
+    const source = amazon ? {
+      title: '选取 MOD 仓库',
+      read: () => modAddresses(load().locations),
+      empty: '本浏览器尚无 MOD 仓库。可在 MOD 打开 Deal 后选仓库，或在这里粘贴完整地址。',
+    } : {
+      title: '重新读取本页',
+      read() {
+        if (path !== location.pathname) fail('页面已切换，请重新打开地址簿。');
+        return currentWarehouses();
+      },
+      empty: '未识别完整仓库。请打开 Deal 的 SHIP TO ADDRESS 或 Locations，也可以粘贴仓库地址。',
+    };
+    showWarehouseBook(bookBox, amazon ? amazonBook : modBook, source, '', !amazon);
+  }
+  bookButton.onclick = event => {
+    if (!event.isTrusted) return;
+    if (bookBox.hidden) openWarehouseBook();
+    else {
+      bookBox.hidden = true;
+      bookBox.replaceChildren();
+      bookButton.setAttribute('aria-expanded', 'false');
+    }
+  };
   const alias = el(tools, 'input');
   alias.placeholder = '此浏览器的来源别名';
   alias.setAttribute('aria-label', alias.placeholder);
@@ -2739,24 +3469,6 @@
     }
     action('采集当前页', () => collectAmazon(false), !currentPage && !inHistory);
     action('重新读取当前页', () => collectAmazon(true));
-    function heldTracking(db) {
-      const marks = loadSubmissionState();
-      if (!marks) return null;
-      // Compare only tracking numbers already in this script's snapshot.
-      // A match blocks a candidate without exporting any MOD receipt fields.
-      const { exact: held, wrapped } = receiptHolds(db.lines || [], marks.submitted);
-      for (const pack of db.packs || []) {
-        if (submissionHold(pack)) {
-          held.add(normalizeTracking(pack.tracking));
-          suspectWrap(pack.tracking, wrapped);
-        }
-      }
-      for (const order of db.orders || []) {
-        held.add(normalizeTracking(order.tracking));
-        suspectWrap(order.tracking, wrapped);
-      }
-      return { exact: held, wrapped };
-    }
     action('导出此来源', () => {
       const source = alias.value.trim(), db = load();
       const held = heldTracking(db);
@@ -2838,7 +3550,7 @@
         say('');
         renderTrackingLines(note, { known: receiverRules(load().locations), lines: [
           '预核 ' + rows.length + ' 单，' + payload.pending.length + ' 个配送组。发货后再采集物流号。',
-          receiverWords().hint, ...receiverPreview(payload),
+          receiverWords().hint, ...receiverPreview(payload, rows),
         ] });
         watchBatch(() => { note.textContent = ''; });
       } catch {
@@ -2850,10 +3562,10 @@
     });
   } else {
     hint.textContent =
-      '清除筛选后，在 Locations 同步仓库，在 Received Items 同步收货，在 Tracking 同步报单。Commit 核价按月读取 View 历史。当前页面 2 分钟内可复用本机结果，正式报单前请到原站复核。';
+      '在当前 Deal 列表或详情选取 SHIP TO ADDRESS，也可粘贴整段仓库信息。完整同步仍在 Locations 操作。Received Items 同步收货，Tracking 同步报单。Commit 核价按月读取 View 历史。';
     // Invalidate transient reuse on navigation, account changes and native filter edits.
     const changedScope = (event) => {
-      if (event?.target !== host) stopModRead('页面或筛选范围已改变，已停止读取');
+      if (event?.target !== host && event?.target !== open) stopModRead('页面或筛选范围已改变，已停止读取');
     };
     document.addEventListener('input', changedScope, true);
     document.addEventListener('change', changedScope, true);
@@ -2933,7 +3645,15 @@
       ['lines', '同步收货'],
       ['orders', '同步报单'],
     ]) {
-      action(label, () => readMod((refresh) => syncModTable(kind, refresh)), kind === 'lines');
+      action(label, () => readMod(async refresh => {
+        if (kind === 'locations' && !page(kind)) {
+          checkModRead();
+          openWarehouseBook();
+          say('本页没有完整分页仓库表。可勾选仓库用于分流，原 Locations 快照保留。');
+          return;
+        }
+        await syncModTable(kind, refresh);
+      }), kind === 'lines');
     }
     action('同步 Commit', async () => {
       if (prices.value !== 'pricing') {
@@ -3107,6 +3827,7 @@
         say('已更新本条收货地址，按当前仓库清单重新比对');
       });
   }
+  let platformFilter = '';
   function render() {
     const db = load(),
       pending = db.pending || [],
@@ -3177,6 +3898,9 @@
         }
         for (const [source, rows] of bySource) bySource.set(source, receiverIndex(rows));
         el(stats, 'small', '本机记录 · ' + receiverWords().hint);
+        const actions = parcelTools(el(stats, 'div'), known, { filter: platformFilter,
+          changed(value) { platformFilter = value; list.hidden = !!value; },
+        });
         const overview = el(stats, 'div');
         Object.assign(overview.style, { maxHeight: '220px', overflowY: 'auto' });
         for (const row of visible) {
@@ -3184,9 +3908,10 @@
             '…' + (row.order || '').slice(-7) + ' · 待补物流') + ' · ');
           line.style.padding = '3px 0';
           const conflict = row.tracking && byNumber.get(normalizeTracking(row.tracking)) > 1;
-          line.append(receiverBadge(conflict ? null : receiverForRow(row, bySource.get(row.source)), known));
+          actions.add(line, line, { ...row, destination: conflict ? null : receiverForRow(row, bySource.get(row.source)) });
         }
-      }
+        actions.applyFilter();
+      } else list.hidden = false;
     } else
       el(
         stats,
@@ -3339,6 +4064,8 @@
   }
   search.oninput = scope.onchange = mode.onchange = render;
   open.onclick = () => {
+    if (!amazon && modAccessPage.test(location.pathname)) return;
+    if (windowControls.suspended() && panel.hidden) return windowControls.restore();
     if (!panel.hidden) return;
     panel.hidden = false;
     if (modal && typeof modal.showModal === 'function') {

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Amazon 物流号与包裹商品金额助手
 // @namespace    https://github.com/eldridgechen/amazonTrack
-// @version      1.2.21
+// @version      1.2.22
 // @description  从 Amazon 物流详情页精确读取运单号，提供本地复核、导出及 Buying Group 地址分流。
 // @match        https://www.amazon.com/your-orders/*
 // @match        https://www.amazon.com/gp/css/order-history*
@@ -19,7 +19,7 @@
   const BUTTON_ID = 'amazon-tracking-assistant-button';
   const PANEL_ID = 'amazon-tracking-assistant-panel';
   const STORAGE_KEY = 'amazon-tracking-assistant-submissions-v1';
-  const SCRIPT_VERSION = '1.2.21';
+  const SCRIPT_VERSION = '1.2.22';
   const ORDER_RE = /\b\d{3}-\d{7}-\d{7}\b/g;
 
   const text = value => String(value || '').replace(/\s+/g, ' ').trim();
@@ -51,6 +51,7 @@
       captured: 'Read at {time}. Successful results can be reused on this page for 2 minutes.',
       reused: 'Reused the read from {time}. No new requests. Use Read again now to check for changes.',
       stopped: 'Stopped for sign-in, verification, a limit, interruption or page change. Completed {count} packages. Not attempted: {remaining} package pages. Check Amazon before reading again.',
+      guide: 'How matching and amounts work', more: 'More tools',
       title: 'Amazon Package Workbench', close: 'Close', language: 'Language', system: 'System language',
       overview: 'Read {visited} of {total} candidate package pages; found {count} tracking numbers; {errors} errors.',
       warning: 'Tracking numbers come only from .pt-delivery-card-trackingId. Review means fallback or conflicting order details. Submitted (local) is not a platform receipt.',
@@ -92,6 +93,7 @@
       captured: '本次读取时间 {time}。同页成功结果可在 2 分钟内复用。',
       reused: '已复用 {time} 的读取结果，未发起新请求。如需核实变化，请点“立即重新读取”。',
       stopped: '登录、验证、访问限制、读取中断或页面变化，已停止。已完成 {count} 个包裹，未尝试 {remaining} 个物流页。请先在 Amazon 核对，再手动读取。',
+      guide: '识别与计价说明', more: '更多工具',
       title: 'Amazon 物流工作台', close: '关闭', language: '语言', system: '跟随系统',
       overview: '候选物流页 {total} 个，成功读取 {visited} 个，识别 {count} 个单号；异常 {errors} 个。',
       warning: '仅从 .pt-delivery-card-trackingId 读取单号。“待复核”表示仅有订单卡关联或关联有冲突；“已报单（本地）”不是平台成功回执。',
@@ -132,6 +134,7 @@
       captured: '本次讀取時間 {time}。同頁成功結果可在 2 分鐘內重複使用。',
       reused: '已重複使用 {time} 的讀取結果，未發出新請求。如需核實變化，請按「立即重新讀取」。',
       stopped: '登入、驗證、存取限制、讀取中斷或頁面變更，已停止。已完成 {count} 個包裹，未嘗試 {remaining} 個物流頁。請先在 Amazon 核對，再手動讀取。',
+      guide: '辨識與計價說明', more: '更多工具',
       title: 'Amazon 物流工作台', close: '關閉', language: '語言', system: '跟隨系統',
       overview: '候選物流頁 {total} 個，成功讀取 {visited} 個，識別 {count} 個單號；異常 {errors} 個。',
       warning: '僅從 .pt-delivery-card-trackingId 讀取單號。「待複核」表示僅有訂單卡關聯或關聯有衝突；「已報單（本機）」不是平台成功回執。',
@@ -752,8 +755,8 @@
     if (!addresses.length) return '';
     return unique(addresses).length === 1 ? addresses[0] : invalid;
   }
-  // Amazon-only suggestions. The two standalone scripts share confirmed warehouse
-  // fingerprints, never orders, aliases, plaintext addresses or reporting permissions.
+  // On Amazon the standalone scripts share only local fingerprints and choices.
+  // These suggestions never grant eligibility for reporting or reconciliation.
   const receiverPrefix = 'amazontrack-receiver-v1:';
   const receiverSites = ['Buying Group', 'MOD', 'BFMR'];
   const receiverCopy = {
@@ -763,7 +766,13 @@
       confirm: '为这个仓库记住以下选择？同一浏览器的同址包裹会一起更新。只保存地址摘要和选项，不报单。',
       stale: '收货商设置已变化，请重新核对。', failed: '未能保存，请检查浏览器存储。',
       reference: '核对会员标识', warehouse: '同步仓库', local: '本机设置',
-      hint: '按地址提示收货商。点标签可更改，报单前请核对仓库和会员。',
+      hint: '下拉框只改此包裹或配送组。地址标签影响同仓包裹。报单前请核对会员和平台历史。',
+      parcel: '仅此包裹', group: '仅此组', reset: '取消指定', assigned: '已指定', fromGroup: '配送组指定',
+      all: '全部平台', none: '未分配', copy: '复制该平台单号', handoff: '复制给工作台', copied: '已复制', skipped: '跳过待核或同号', noCopy: '没有可复制的单号',
+      copyError: '无法复制，请检查剪贴板权限。', book: '仓库地址簿', paste: '粘贴街道、单元、城市、州、邮编，可粘贴整段 Deal。不要填写姓名或电话。',
+      rules: '此浏览器仅记仓库编号和平台。可重新粘贴地址替换，留空只改平台。', select: '识别地址', save: '保存所选',
+      edit: '修改', remove: '删除', cancel: '取消', saved: '已保存', invalid: '请核对完整美国仓库地址、单元与邮编。',
+      reviewBook: '只添加勾选的仓库，用于分流提示。', duplicate: '已在地址簿中', replace: '替换仓库', pick: '请勾选一个或多个仓库。',
     },
     'zh-TW': {
       title: '收貨商', choose: '設定收貨商', check: '待複核', missing: '缺地址', conflict: '地址或關聯衝突', incomplete: '地址不完整',
@@ -771,7 +780,13 @@
       confirm: '為這個倉庫記住以下選擇？同一瀏覽器的同址包裹會一起更新。只儲存地址摘要和選項，不報單。',
       stale: '收貨商設定已變更，請重新核對。', failed: '未能儲存，請檢查瀏覽器儲存空間。',
       reference: '核對會員標識', warehouse: '同步倉庫', local: '本機設定',
-      hint: '按地址提示收貨商。點標籤可變更，報單前請核對倉庫和會員。',
+      hint: '下拉選單只改此包裹或配送組。地址標籤影響同倉包裹。報單前請核對會員和平台歷史。',
+      parcel: '僅此包裹', group: '僅此組', reset: '取消指定', assigned: '已指定', fromGroup: '配送組指定',
+      all: '全部平台', none: '未分配', copy: '複製該平台單號', handoff: '複製給工作台', copied: '已複製', skipped: '略過待核或同號', noCopy: '沒有可複製的單號',
+      copyError: '無法複製，請檢查剪貼簿權限。', book: '倉庫地址簿', paste: '貼上街道、單元、城市、州、郵遞區號，可貼上整段 Deal。請勿填寫姓名或電話。',
+      rules: '此瀏覽器僅記倉庫編號和平台。可重新貼上地址替換，留空只改平台。', select: '辨識地址', save: '儲存所選',
+      edit: '修改', remove: '刪除', cancel: '取消', saved: '已儲存', invalid: '請核對完整美國倉庫地址、單元與郵遞區號。',
+      reviewBook: '只新增勾選的倉庫，用於分流提示。', duplicate: '已在地址簿中', replace: '替換倉庫', pick: '請勾選一個或多個倉庫。',
     },
     en: {
       title: 'Recipient', choose: 'Set recipient', check: 'Review', missing: 'Missing address', conflict: 'Address or order conflict', incomplete: 'Incomplete address',
@@ -779,7 +794,14 @@
       confirm: 'Remember this choice for all parcels at this warehouse in this browser? Only fingerprints and the choice are saved. Nothing will be submitted.',
       stale: 'The saved choice changed. Check again.', failed: 'Could not save. Check browser storage.',
       reference: 'Check member ID', warehouse: 'Synced warehouse', local: 'Local choice',
-      hint: 'Select a recipient label to edit it. Check the warehouse and member ID before reporting.',
+      hint: 'The menu assigns one parcel or group. Address labels apply to the whole warehouse. Check your member ID and reporting history.',
+      parcel: 'This parcel', group: 'This group', reset: 'Clear assignment', assigned: 'Assigned', fromGroup: 'Group assignment',
+      all: 'All platforms', none: 'Unassigned', copy: 'Copy platform tracking IDs', handoff: 'Copy for workbench', copied: 'Copied', skipped: 'Held or duplicate', noCopy: 'No eligible tracking IDs',
+      copyError: 'Could not copy. Check clipboard access.', book: 'Warehouse addresses', paste: 'Paste a US street, unit, city, state and ZIP or a Deal block. Omit names and phone numbers.',
+      rules: 'This browser saves warehouse fingerprints and platforms only. Paste an address to replace it or leave blank to change only the platform.',
+      select: 'Find addresses', save: 'Save selected', edit: 'Edit', remove: 'Delete', cancel: 'Cancel', saved: 'Saved',
+      invalid: 'Check the complete US warehouse address, unit and ZIP.', reviewBook: 'Save checked warehouses for suggestions only.',
+      duplicate: 'Already saved', replace: 'Replace warehouse', pick: 'Choose one or more warehouses.',
     },
   };
 
@@ -791,7 +813,8 @@
     PLACE: 'PL', TERRACE: 'TER', PLAZA: 'PLZ', TRAIL: 'TRL', TURNPIKE: 'TPKE' };
   function receiverAddress(value) {
     if (typeof value !== 'string' || value.length > 220) return null;
-    const normalized = addressKey(value).replace(/\b[A-Z]+\b/g, word => receiverSuffix[word] || word);
+    const normalized = addressKey(value.replace(/[,，]\s*/g, ' ').replace(/[\u2010-\u2014]/g, '-'))
+      .replace(/\b[A-Z]+\b/g, word => receiverSuffix[word] || word);
     const match = /^(\d{1,7}[A-Z]? [A-Z0-9][A-Z0-9 '-]*? (?:RD|CIR|ST|AVE|WAY|BLVD|DR|LN|PL|PKWY|CT|HWY|TER|PLZ|TRL|TPKE|LOOP|PIKE)(?: (?:N|NE|E|SE|S|SW|W|NW))?)(?: UNIT ([A-Z0-9-]{1,16}))?(?: ([A-Z]{1,3}-?\d{3,8}))? ([A-Z][A-Z '-]* [A-Z]{2} \d{5})$/.exec(normalized);
     if (!match) return null;
     const [, street, unit, reference, city] = match;
@@ -799,6 +822,46 @@
         city.endsWith(' 00000') || (unit && !/^(?:[A-Z]{1,3}|(?=.*\d)[A-Z0-9]+(?:-[A-Z0-9]+)*)$/.test(unit))) return null;
     return { full: street + (unit ? ' UNIT ' + unit : '') + ' ' + city,
       building: street + ' ' + city, unit, annotated: !!reference };
+  }
+
+  // Only accept complete street-to-ZIP candidates. The user checks the list
+  // before saving. Never store the surrounding Deal, recipient or reference.
+  function warehouseCandidates(raw) {
+    if (typeof raw !== 'string' || raw.length > 100000 || /[\u202a-\u202e\u2066-\u2069]/.test(raw)) return [];
+    const parts = raw.split(/\bSHIP TO ADDRESS(?:ES)?(?:\s*[:：]|[ \t]*\r?\n)/i);
+    if (parts.length > 2) return [];
+    const lines = parts.at(-1).split(/[\r\n;；]+|\bcontent_copy\b/gi).map(line => text(line)
+      .replace(/^(?:[•●]\s*|\d+[.)]\s+|(?:street |shipping )?address\s*[:：]\s*)/i, '')).filter(Boolean);
+    const found = new Set();
+    for (let i = 0; i < lines.length; i++) {
+      if (/^(?:billing|personal|return|payment|profile|account|contact|recommended|related)\b/i.test(lines[i])) break;
+      if (!/^\d{1,7}[a-z]?\s/i.test(lines[i])) continue;
+      let candidate = '';
+      for (let j = i; j < Math.min(lines.length, i + 6); j++) {
+        if (j > i && /^\d{1,7}[a-z]?\s+\w/i.test(lines[j])) break;
+        candidate = text(candidate + ' ' + lines[j]);
+        if (candidate.length > 220) break;
+        const address = receiverAddress(candidate);
+        if (address) { found.add(address.full); i = j; break; }
+      }
+    }
+    return [...found];
+  }
+
+  const bookKey = receiverPrefix + 'book';
+  const digestPattern = /^\d{1,3}(?:\.\d{1,3}){31}$/;
+  function readBook() {
+    const rows = JSON.parse(localStorage.getItem(bookKey) ?? '[]');
+    if (!Array.isArray(rows) || rows.some(row => typeof row?.full !== 'string' || typeof row.building !== 'string' ||
+        Object.keys(row).length !== 3 || !digestPattern.test(row.full) || !digestPattern.test(row.building) ||
+        !receiverSites.includes(row.site))) throw Error();
+    return rows;
+  }
+  const bookNumber = id => '#' + id.full.split('.').slice(0, 4)
+    .map(byte => Number(byte).toString(16).padStart(2, '0')).join('').toUpperCase();
+  function notifyReceiverChange() {
+    if (window.dispatchEvent) window.dispatchEvent(new Event(receiverChanged));
+    else refreshReceivers();
   }
 
   function receiverRules(locations) {
@@ -827,16 +890,19 @@
       const raw = localStorage.getItem(id.key);
       const choices = raw === null ? {} : JSON.parse(raw);
       if (!choices || typeof choices !== 'object' || Array.isArray(choices) ||
-          Object.entries(choices).some(([k, v]) => !/^\d{1,3}(?:\.\d{1,3}){31}$/.test(k) ||
+          Object.entries(choices).some(([k, v]) => !digestPattern.test(k) ||
             !(receiverSites.includes(v) || v === 'shared'))) throw Error();
       const manual = choices[id.full];
-      const noUnit = choices[id.building] || mod?.has(address.building);
+      const neighbors = readBook().filter(row => row.building === id.building);
+      const matches = neighbors.filter(row => row.full === id.full);
+      const noUnit = choices[id.building] || mod?.has(address.building) || neighbors.some(row => row.full === id.building);
       const hasUnits = Object.keys(choices).some(k => k !== id.building) ||
-        (mod && (mod.size > 1 || !mod.has(address.building)));
+        neighbors.some(row => row.full !== id.building) || (mod && (mod.size > 1 || !mod.has(address.building)));
       const mixed = (noUnit && (address.unit || hasUnits)) || (!address.unit && hasUnits);
-      const shared = manual === 'shared' || (synced && manual && manual !== 'MOD');
-      const reason = mixed ? 'unit' : shared ? 'shared' : '';
-      return { raw, choices, manual, synced, reason, site: reason ? '' : synced ? 'MOD' : manual };
+      const sites = unique([manual, synced && 'MOD', ...matches.map(row => row.site)]);
+      const reason = mixed ? 'unit' : manual === 'shared' || sites.length > 1 ? 'shared' : '';
+      return { raw, choices, manual, synced, reason, site: reason ? '' : sites[0],
+        number: matches.length ? bookNumber(id) : '' };
     } catch (_) {
       return { reason: 'unavailable' };
     }
@@ -846,11 +912,11 @@
   const receiverViews = new WeakMap();
   function refreshReceivers() {
     for (const parent of receiverPanels()) {
-      for (const view of parent?.querySelectorAll('[data-receiver]') || []) receiverViews.get(view)?.();
+      for (const view of parent?.querySelectorAll('[data-receiver], [data-parcel]') || []) receiverViews.get(view)?.();
     }
   }
 
-  function receiverBadge(destination, known) {
+  function receiverBadge(destination, known, update) {
     const words = receiverWords(), address = receiverAddress(destination);
     const view = document.createElement('span');
     view.dataset.receiver = '';
@@ -883,6 +949,7 @@
     known.digests.get(address.full).then(id => {
       const paint = () => {
         const state = receiverState(address, id, known);
+        update?.(state);
         view.replaceChildren();
         if (state.reason === 'unavailable') { review(state.reason); return; }
         if (state.reason) review(state.reason);
@@ -908,20 +975,272 @@
                 if (localStorage.getItem(id.key) !== updated) throw Error();
               } catch (_) { paint(); window.alert(words.failed); return; }
               // Storage events only fire in other tabs. No address data in this event.
-              if (window.dispatchEvent) window.dispatchEvent(new Event(receiverChanged));
-              else refreshReceivers();
+              notifyReceiverChange();
             });
           }
         });
         toggle.setAttribute('aria-expanded', 'false');
         toggle.title = (state.synced ? words.warehouse : words.local) + ' · ' + words.hint;
         if (state.reason === 'unit' && !state.manual) toggle.remove();
+        if (state.number) view.append(state.number);
         if (state.site && address.annotated) view.append(words.reference);
       };
       receiverViews.set(view, paint);
       paint();
     });
     return view;
+  }
+
+  function platformNode(parent, tag, label) {
+    const node = document.createElement(tag);
+    if (label != null) node.textContent = label;
+    if (tag === 'button') node.type = 'button';
+    if (tag === 'button' || tag === 'select')
+      Object.assign(node.style, { font: 'inherit', cursor: 'pointer', padding: '4px 7px', color: '#075e56',
+        background: 'white', border: '1px solid #afcbc8', borderRadius: '6px', margin: '2px' });
+    parent.append(node);
+    return node;
+  }
+  function platformSelect(parent, label, value) {
+    const select = platformNode(parent, 'select');
+    select.setAttribute('aria-label', label);
+    if (value === '') platformNode(select, 'option', label).value = '';
+    for (const name of receiverSites) platformNode(select, 'option', name).value = name;
+    if (value) select.value = value;
+    return select;
+  }
+
+  const amazonBook = {
+    read: readBook,
+    async entry(value, site) {
+      const id = await receiverId(receiverAddress(value));
+      if (!id) throw Error();
+      return { building: id.building, full: id.full, site };
+    },
+    save(rows) {
+      localStorage.setItem(bookKey, JSON.stringify(rows));
+      notifyReceiverChange();
+    },
+  };
+  function showWarehouseBook(box, message = '') {
+    const store = amazonBook;
+    const words = receiverWords();
+    box.replaceChildren();
+    let rows;
+    try { rows = store.read(); } catch (_) { box.textContent = words.unavailable; return; }
+    const name = bookNumber;
+    const status = platformNode(box, 'div', message);
+    status.setAttribute('role', 'status');
+    platformNode(box, 'small', store.hint || words.rules);
+    const edit = platformNode(box, 'div');
+    const site = platformSelect(edit, words.title, 'MOD');
+    const input = platformNode(edit, 'textarea');
+    input.placeholder = words.paste;
+    input.setAttribute('aria-label', words.paste);
+    input.rows = 3;
+    input.autocomplete = 'off';
+    input.spellcheck = false;
+    input.maxLength = 100000;
+    Object.assign(input.style, { display: 'block', width: '100%', boxSizing: 'border-box', margin: '5px 0', font: 'inherit' });
+    const options = platformNode(edit, 'div');
+    let editing = null, picks = [];
+    function button(parent, label, handler) {
+      const b = platformNode(parent, 'button', label);
+      b.onclick = async event => {
+        if (!event.isTrusted || b.disabled) return;
+        b.disabled = true;
+        try { await handler(); }
+        catch (_) { status.textContent = words.failed; }
+        finally { b.disabled = false; }
+      };
+      return b;
+    }
+    const refresh = () => showWarehouseBook(box);
+    function save(next) {
+      // A stale editor must never overwrite another tab's results.
+      if (JSON.stringify(store.read()) !== JSON.stringify(rows)) { status.textContent = words.stale; return; }
+      store.save(next);
+      if (JSON.stringify(store.read()) !== JSON.stringify(next)) throw Error();
+      showWarehouseBook(box, words.saved);
+    }
+    function preview(values) {
+      options.replaceChildren();
+      status.textContent = values.length ? words.reviewBook : words.invalid;
+      picks = values.map(value => {
+        const line = platformNode(options, 'label');
+        line.style.display = 'block';
+        const check = platformNode(line, 'input');
+        check.type = 'checkbox';
+        check.checked = values.length === 1;
+        line.append(' ' + value);
+        return { check, value };
+      });
+    }
+    input.oninput = () => { picks = []; options.replaceChildren(); };
+    button(edit, words.select, () => preview(warehouseCandidates(input.value)));
+    button(edit, words.save, async () => {
+      if (input.value.trim() && !picks.length) { preview(warehouseCandidates(input.value)); return; }
+      const values = picks.filter(p => p.check.checked).map(p => p.value);
+      const platform = site.value;
+      if (!receiverSites.includes(platform)) throw Error();
+      if ((!values.length && (!editing || picks.length)) || (editing && values.length > 1)) {
+        status.textContent = words.pick;
+        return;
+      }
+      const row = editing;
+      const changes = values.length ? await Promise.all(values.map(v => store.entry(v, platform))) : [{ ...row, site: platform }];
+      const next = rows.filter(r => r !== row);
+      const fresh = changes.filter(r => !next.some(w => w.site === r.site && w.full === r.full));
+      if (!fresh.length) { status.textContent = words.duplicate; return; }
+      if (!window.confirm((row ? words.replace + ' ' + name(row) : words.reviewBook) + '\n' + platform + '\n' +
+          fresh.map(name).join('\n'))) return;
+      save([...next, ...fresh]);
+    });
+    button(edit, words.cancel, refresh);
+    for (const row of rows) {
+      const line = platformNode(box, 'div', row.site + ' · ' + name(row) + ' ');
+      button(line, words.edit, () => {
+        editing = row;
+        site.value = row.site;
+        input.value = '';
+        input.oninput();
+        status.textContent = words.replace + ' ' + name(row);
+        input.focus?.();
+      });
+      button(line, words.remove, () => {
+        if (window.confirm(words.remove + ' ' + row.site + ' · ' + name(row) + '?')) save(rows.filter(r => r !== row));
+      });
+    }
+  }
+
+  function parcelTools(parent, known, { selected = () => true, filter = '', changed = () => {} } = {}) {
+    const words = receiverWords(), entries = [];
+    const owner = amazonAccount(), url = location.href;
+    const current = () => owner === amazonAccount() && url === location.href && !amazonRestricted(document);
+    const menu = platformSelect(parent, words.all, '');
+    menu.dataset.platformFilter = '';
+    platformNode(menu, 'option', words.none).value = 'none';
+    if (filter) menu.value = filter;
+    const feedback = platformNode(parent, 'small');
+    feedback.setAttribute('aria-live', 'polite');
+    let copyButton, handoff;
+    const hidden = entry => !!menu.value && (entry.site || 'none') !== menu.value;
+    function applyFilter() {
+      const site = menu.value;
+      for (const entry of entries) entry.target.hidden = hidden(entry);
+      if (receiverSites.includes(site) && entries.some(entry => entry.tracking)) {
+        if (!copyButton) {
+          copyButton = platformNode(parent, 'button', words.copy);
+          copyButton.onclick = copyPlatform;
+          handoff = platformNode(parent, 'button', words.handoff);
+          handoff.onclick = event => copyPlatform(event, true);
+        }
+        copyButton.textContent = words.copy + ' · ' + site;
+      } else if (copyButton) {
+        copyButton.remove();
+        handoff.remove();
+        copyButton = handoff = null;
+      }
+      changed(site);
+    }
+    menu.onchange = () => { feedback.textContent = ''; applyFilter(); };
+
+    async function copyPlatform(event, workbench = false) {
+      const site = menu.value;
+      if (!event.isTrusted || !receiverSites.includes(site)) return;
+      if (!current()) { feedback.textContent = words.stale; return; }
+      const before = entries.filter(e => e.site === site && e.tracking && selected(e.tracking));
+      let held;
+      try { held = platformHolds(known, before); } catch (_) { /* No trustworthy history. */ }
+      if (!held) { feedback.textContent = words.unavailable; return; }
+      refreshReceivers();
+      const ids = unique(before.filter(e => e.site === site && !e.blocked && !held.has(e.tracking)).map(e => e.tracking));
+      if (!ids.length) { feedback.textContent = words.noCopy; return; }
+      try {
+        // Human-readable heading for desktop intake. Bare carrier numbers
+        // remain a separate action for the platform's own tracking field.
+        await navigator.clipboard.writeText((workbench ? site + '\n' : '') + ids.join('\n'));
+        feedback.textContent = words.copied + ' ' + ids.length +
+          (before.length > ids.length ? ' · ' + words.skipped + ' ' + (before.length - ids.length) : '');
+      } catch (_) { feedback.textContent = words.copyError; }
+    }
+
+    function add(target, cell, row) {
+      const tracking = normalizeTracking(row.tracking);
+      const group = row.group || (row.order && row.items?.length && row.copy &&
+        [row.order, previewGroup(row), row.copy]);
+      const identity = tracking ? ['tracking', tracking, unique(row.orders || []).sort()] : group;
+      const entry = { target, tracking, row };
+      entries.push(entry);
+      const held = row.destination === null || row.review || row.itemConflict || row.associationHold ||
+        row.orderConfidence === '待复核' || row.detail?.conflict || submissionHold(row);
+      let state = {}, key, groupKeys, saved;
+      const label = tracking ? words.parcel : words.group;
+      const selector = platformSelect(cell, label, '');
+      selector.dataset.parcel = '';
+      selector.disabled = true;
+      const summary = platformNode(cell, 'small');
+      function paint() {
+        const read = k => {
+          const choice = localStorage.getItem(k);
+          if (choice !== null && !receiverSites.includes(choice)) throw Error();
+          return choice || '';
+        };
+        entry.site = '';
+        entry.blocked = true;
+        selector.disabled = true;
+        try {
+          if (!key) throw Error();
+          saved = read(key);
+          const groups = groupKeys.map(read);
+          const inherited = !saved && groups.some(Boolean) && groups.every(v => v === groups[0]) ? groups[0] : '';
+          const conflict = !saved && !inherited && groups.some(Boolean);
+          selector.disabled = false;
+          selector.firstElementChild.textContent = saved ? words.reset : label;
+          selector.value = saved;
+          entry.site = saved || inherited || (!conflict && state.site) || '';
+          entry.blocked = held || conflict || state.reason === 'unavailable' ||
+            (!!inherited && (state.reason || (state.site && state.site !== inherited)));
+          const choice = saved ? words.assigned : inherited ? words.fromGroup + ' · ' + inherited : '';
+          summary.textContent = [choice, (conflict || (choice && entry.blocked)) && words.check].filter(Boolean).join(' · ');
+        } catch (_) {
+          if (selector.value) selector.value = '';
+          summary.textContent = words.unavailable;
+        }
+        if (menu.value && target.hidden !== hidden(entry)) {
+          target.hidden = hidden(entry);
+          changed(menu.value);
+        }
+      }
+      selector.onchange = event => {
+        const site = selector.value;
+        if (!event.isTrusted || selector.disabled || (site && !receiverSites.includes(site))) { paint(); return; }
+        try {
+          if (!current() || localStorage.getItem(key) !== (saved || null)) { paint(); window.alert(words.stale); return; }
+          if (site) localStorage.setItem(key, site);
+          else localStorage.removeItem(key);
+          if (localStorage.getItem(key) !== (site || null)) throw Error();
+        } catch (_) { paint(); window.alert(words.failed); return; }
+        feedback.textContent = '';
+        notifyReceiverChange();
+      };
+      // A delivery group is only a hint once a number is issued. Never write
+      // inferred assignments back or let them affect the original package.
+      const groups = tracking ? row.groupHints || [] : [];
+      if (identity) Promise.all([identity, ...groups].map(id => amazonDigest([receiverPrefix, 'parcel', id])))
+        .then(ids => {
+          if (ids.every(Boolean)) [key, ...groupKeys] = ids.map(id => receiverPrefix + 'parcel:' + id);
+          receiverViews.set(selector, paint);
+          paint();
+        });
+      else selector.remove();
+      if (!row.hideAddress) cell.append(' ', receiverBadge(row.destination, known, value => {
+        state = value;
+        if (key) paint();
+      }));
+      if (menu.value) target.hidden = true;
+    }
+    return { add, applyFilter, menu };
   }
 
   function receiverConsensus(values) {
@@ -1005,9 +1324,10 @@
     i => JSON.stringify([i.asin, i.name, i.quantity]),
   ).sort());
 
-  function receiverPreview(payload) {
+  function receiverPreview(payload, rows) {
     const orders = receiverIndex(payload.pending);
-    return [...orders].map(([id, destination]) => ({ line: '…' + id.slice(-7), destination }));
+    return rows.map(row => ({ line: '…' + row.order.slice(-7), destination: orders.get(row.order),
+      groupChoices: row.groups.map(g => g.groupKey) }));
   }
 
   let latestReceiverPanel = null;
@@ -1168,7 +1488,7 @@
       const links = [...header.querySelectorAll('a[href*="order-details"]')];
       const url = links.length === 1 && absoluteUrl(links[0].href);
       if (!sameOrderDetails(url, order) || orders.has(order)) return null;
-      const groups = [], seen = new Set();
+      const groups = [], seen = new Set(), occurrences = new Map();
       for (const box of card.querySelectorAll('.delivery-box')) {
         const status = text(box.querySelector('.yohtmlc-shipment-status-primaryText')?.innerText);
         const upcoming = /^(?:Arriving|Arrives|Ordered|Not yet shipped|Preparing for shipment|Delivery date pending)\b/i.test(status);
@@ -1199,16 +1519,21 @@
           return { name: name.length <= 1024 ? name : '', asin: asinFromElement(a),
             quantity: Number.isSafeInteger(n) && n > 0 ? n : null, price: null };
         });
+        const groupId = link && recentTracker(link, order) && trackerGroup(absoluteUrl(link));
+        const itemKey = previewGroup({ items });
+        const occurrence = (occurrences.get(itemKey) || 0) + 1;
+        occurrences.set(itemKey, occurrence);
+        const groupKey = groupId ? [order, groupId] : [order, itemKey, occurrence];
         if (forTracking) {
           // Counts describe the order card, never the carrier's contents or the warehouse receipt.
           const total = items.length && items.every(i => i.asin && i.name && i.quantity) &&
             items.reduce((sum, item) => sum + item.quantity, 0);
-          groups.push({ trackingUrl: link, progress: groupProgress(status), destination: shippingAddress(box, null),
+          groups.push({ groupKey, trackingUrl: link, progress: groupProgress(status), destination: shippingAddress(box, null),
             units: Number.isSafeInteger(total) && total > 0 ? total : null });
           continue;
         }
         if (!items.length || items.some(i => !i.asin || !i.name)) return null;
-        groups.push({ items, destination: shippingAddress(box, null) });
+        groups.push({ groupKey, items, destination: shippingAddress(box, null) });
       }
       if (groups.length) orders.set(order, forTracking ? { order, date, groups,
         destination: shippingAddress(groups.some(g => g.destination !== '') ? header : card, null) } :
@@ -1287,7 +1612,9 @@
         (!held ? labels.unknown : held.has(tracking) ? labels.held : labels.pending));
     }
     const destination = receiverDestination([result], context.orders, context.packs);
-    lines.push({ line: lines.pop(), destination });
+    const group = [order, trackerGroup(url)];
+    lines.push({ line: lines.pop(), destination, tracking, orders: ids, group, groupHints: [group],
+      review: detail?.conflict || conflictingProgress(progress, detail?.stage) });
     return { lines, known: context.known };
   }
 
@@ -1302,7 +1629,7 @@
       if (JSON.stringify(recentOrders(true)) !== expected) throw new AmazonReadStop();
     };
     const jobs = rows.flatMap(row => row.groups.map((group, i) => ({
-      order: row.order, url: group.trackingUrl, progress: group.progress, units: group.units,
+      order: row.order, group: group.groupKey, url: group.trackingUrl, progress: group.progress, units: group.units,
       label: '…' + row.order.slice(-7) + ' / ' + (i + 1),
     })));
     const seen = new Set();
@@ -1320,7 +1647,7 @@
     const line = (job, issue, detail) => job.label + ' · ' + units(job.units) + ' · ' +
       progressText(job.progress, labels, issue, detail);
     const waiting = (job, result, addresses, packs) => ({
-      line: line(job, result.issue, result.detail),
+      line: line(job, result.issue, result.detail), group: job.group,
       destination: result.issue === 'noLink' ? addresses.get(job.order) :
         receiverDestination([result], addresses, packs),
     });
@@ -1387,7 +1714,9 @@
       const rows = groups.map(({ job, detail }) => line(job, null, conflict ? { conflict: true } : detail));
       const headline = number + ' · ' + labels.check + ' · ' + state + (groups.length > 1 ? ' · ' + labels.merged : '');
       const destination = receiverDestination(groups.map(g => g.result), addresses, packs);
-      return [{ line: headline, destination }, ...rows];
+      const associations = unique(groups.map(g => [...g.result.ids].sort().join(',')));
+      return { line: headline, tracking: number, destination, orders: unique(groups.flatMap(g => g.result.ids)),
+        groupHints: groups.map(g => g.job.group), review: conflict || associations.length > 1, details: rows };
     });
     const tally = (name, group) => {
       const count = group.every(job => job.units) && group.reduce((sum, job) => sum + job.units, 0);
@@ -1396,7 +1725,7 @@
     const totals = tally(labels.numbered, jobs.filter((_, i) => !results[i].issue)) + '  |  ' +
       tally(labels.waiting, jobs.filter((_, i) => results[i].issue));
     return { lines: [info + (reuse ? labels.cached : ''), totals, labels.receipt, labels.notice,
-      receiverWords().hint, ...packages.flat(), ...lines], known };
+      receiverWords().hint, ...packages, ...lines], known };
   }
 
   async function previewOrders(rows, source) {
@@ -1530,6 +1859,18 @@
     } catch (_) { return null; }
   }
 
+  function platformHolds() { return loadSubmissionState()?.submitted; }
+  function amazonBookSection(parent) {
+    const section = platformNode(parent, 'details');
+    const summary = platformNode(section, 'summary', receiverWords().book);
+    Object.assign(summary.style, { cursor: 'pointer', color: '#075e56', padding: '5px 0' });
+    const box = platformNode(section, 'div');
+    section.ontoggle = () => {
+      if (section.open) showWarehouseBook(box);
+      else box.replaceChildren();
+    };
+    return section;
+  }
   function submissionCode(marks, tracking) {
     if (!marks) return 'unknown';
     return marks.submitted.has(normalizeTracking(tracking)) ? 'submitted' : 'pending';
@@ -1623,19 +1964,37 @@
   function renderTrackingLines(element, value) {
     element.textContent = '';
     const lines = typeof value === 'string' ? [value] : value.lines;
-    for (const [index, entry] of lines.entries()) {
-      if (index) element.append('\n');
-      const line = typeof entry === 'string' ? entry : entry.line;
+    let actions;
+    if (lines.some(entry => typeof entry !== 'string')) {
+      const controls = platformNode(element, 'div');
+      actions = parcelTools(controls, value.known);
+      actions.menu.hidden = lines.some(entry => entry.groupChoices);
+      amazonBookSection(controls);
+    }
+    function write(target, line) {
       for (const [i, part] of line.split(/(第 [1-9]\/[1-9] 步|Step [1-9]\/[1-9])/g).entries()) {
-        if (i % 2 === 0) element.append(part);
-        else {
-          const span = document.createElement('span');
-          span.style.whiteSpace = 'nowrap';
-          span.textContent = part;
-          element.append(span);
-        }
+        if (i % 2 === 0) target.append(part);
+        else platformNode(target, 'span', part).style.whiteSpace = 'nowrap';
       }
-      if (typeof entry !== 'string') element.append(' · ', receiverBadge(entry.destination, value.known));
+    }
+    for (const [index, entry] of lines.entries()) {
+      if (typeof entry === 'string') {
+        if (index) element.append('\n');
+        write(element, entry);
+        continue;
+      }
+      const line = platformNode(element, 'span');
+      if (index) line.append('\n');
+      write(line, entry.line);
+      line.append(' · ');
+      if (entry.groupChoices) {
+        line.append(receiverBadge(entry.destination, value.known));
+        entry.groupChoices.forEach((group, i) => {
+          const slot = platformNode(line, 'span', ' / ' + (i + 1) + ' ');
+          actions.add(slot, slot, { group, hideAddress: true });
+        });
+      } else actions.add(line, line, entry);
+      for (const detail of entry.details || []) write(line, '\n' + detail);
     }
   }
 
@@ -1692,6 +2051,169 @@
     }
   }
 
+  // Each script is installable on its own. Moving or folding only affects this
+  // window, never the scan, its selection, or the user's stored package data.
+  function floatingPanel(panel, parent, title, corner, modal = null, lang = () => 'zh-CN') {
+    const win = globalThis.window;
+    const bar = document.createElement('div');
+    const restore = document.createElement('button');
+    let folded = false, narrow = false, minimize, dock;
+    const original = { left: panel.style.left || '', top: panel.style.top || '', bottom: panel.style.bottom || '',
+      right: panel.style.right || '', width: panel.style.width || '', maxHeight: panel.style.maxHeight || '' };
+    Object.assign(bar.style, { position: 'fixed', ...corner, zIndex: '2147483646', display: 'none',
+      background: '#12504d', color: 'white', boxShadow: '0 4px 16px #102f3240', padding: '4px 8px',
+      borderRadius: '10px', alignItems: 'center', maxWidth: '92vw', font: '600 13px/1.5 system-ui,sans-serif' });
+    const grip = document.createElement('span');
+    grip.textContent = '⠿';
+    Object.assign(grip.style, { padding: '3px 8px', fontSize: '18px' });
+    restore.type = 'button';
+    Object.assign(restore.style, { background: 'transparent', color: 'white', padding: '6px', border: 'none',
+      cursor: 'pointer', font: 'inherit', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' });
+    bar.append(grip, restore);
+    parent.append(bar);
+
+    // Preserve the CSS anchor until a deliberate move. A transient resize or
+    // hiding a tab must not push the window to (6,6) or lose its last position.
+    const positions = new Map();
+    function place(node, x, y, remember = true) {
+      if (remember) positions.set(node, { x, y });
+      const r = node.getBoundingClientRect();
+      if (!r.width || !r.height || !win?.innerWidth || !win.innerHeight) return;
+      const limit = (v, end) => Math.max(6, Math.min(Math.round(v), end - 6)) + 'px';
+      Object.assign(node.style, { left: limit(x, win.innerWidth - r.width), top: limit(y, win.innerHeight - r.height),
+        right: 'auto', bottom: 'auto', margin: '0' });
+    }
+    const target = () => modal?.open ? modal : panel;
+    function clamp() {
+      const node = folded ? bar : target();
+      if (!node.getBoundingClientRect || (panel.hidden && !folded)) return;
+      const pos = positions.get(node);
+      if (pos) place(node, pos.x, pos.y, false);
+    }
+    function reset(node) {
+      positions.delete(node);
+      if (node === bar) Object.assign(bar.style, { top: '', bottom: '', right: '', left: '', ...corner });
+      else if (node === modal) Object.assign(node.style, { left: '', top: '', bottom: '', right: '', margin: '' });
+      else Object.assign(panel.style, { ...original, margin: '' });
+    }
+    const words = () => lang() === 'en'
+      ? ['Minimize', 'Restore', 'Dock right', 'Full size', 'Drag to move · Arrow keys to move · Home to reset']
+      : lang() === 'zh-TW' ? ['最小化', '還原', '靠邊', '展開', '拖曳移動 · 方向鍵微調 · Home 復位']
+        : ['最小化', '还原', '靠边', '展开', '拖动移动 · 方向键微调 · Home 复位'];
+    function move(handle, getNode) {
+      handle.tabIndex = 0;
+      handle.title = words()[4];
+      Object.assign(handle.style, { cursor: 'grab', touchAction: 'none', userSelect: 'none' });
+      let drag;
+      handle.onpointerdown = e => {
+        if (e.button !== 0 || e.isPrimary === false) return;
+        const node = getNode(), rect = node.getBoundingClientRect();
+        try { handle.setPointerCapture?.(e.pointerId); } catch (_) { return; }
+        drag = { id: e.pointerId, node, x: e.clientX - rect.left, y: e.clientY - rect.top };
+        handle.style.cursor = 'grabbing';
+        e.preventDefault();
+      };
+      handle.onpointermove = e => {
+        if (drag && drag.id === e.pointerId) place(drag.node, e.clientX - drag.x, e.clientY - drag.y);
+      };
+      handle.onpointerup = handle.onpointercancel = handle.onlostpointercapture = e => {
+        if (drag && drag.id === e.pointerId) { drag = null; handle.style.cursor = 'grab'; }
+      };
+      handle.onkeydown = e => {
+        const delta = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
+        if (!delta && e.key !== 'Home') return;
+        e.preventDefault();
+        e.stopPropagation();
+        const node = getNode(), r = node.getBoundingClientRect();
+        if (delta) place(node, r.left + delta[0] * 24, r.top + delta[1] * 24);
+        else if (node === panel && narrow) dock.click();
+        else reset(node);
+      };
+    }
+    move(grip, () => bar);
+    function reopen() {
+      if (modal?.showModal && !narrow && !modal.open) modal.showModal();
+      clamp();
+    }
+    restore.onclick = () => {
+      if (!folded) return;
+      folded = false;
+      bar.style.display = 'none';
+      panel.hidden = false;
+      reopen();
+      minimize.focus?.({ preventScroll: true });
+    };
+    function bind(header, heading, close) {
+      const labels = words();
+      move(heading, target);
+      // Empty header space also drags. Keep the buttons/selects interactive.
+      header.onpointerdown = e => { if (e.target === header) heading.onpointerdown(e); };
+      header.style.cursor = 'grab';
+      grip.title = labels[4];
+      restore.textContent = labels[1] + ' · ' + title();
+      restore.title = restore.textContent;
+      Object.assign(header.style, { display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '8px',
+        position: 'sticky', top: modal ? '-20px' : '-14px', left: '0', zIndex: '5', background: '#fff',
+        paddingBlock: '7px', borderBottom: '1px solid #dae5e6', marginBottom: '8px' });
+      Object.assign(heading.style, { marginRight: 'auto', flex: '1 1 155px', fontSize: '15px', paddingLeft: '18px',
+        backgroundImage: 'radial-gradient(#719397 1px, transparent 1.5px), radial-gradient(#719397 1px, transparent 1.5px)',
+        backgroundSize: '5px 5px', backgroundRepeat: 'repeat-y', backgroundPosition: 'left center, 5px center' });
+      function action(label) {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.textContent = label;
+        header.insertBefore(b, close);
+        return b;
+      }
+      dock = action(labels[narrow ? 3 : 2]);
+      minimize = action(labels[0]);
+      for (const b of [dock, minimize, close]) Object.assign(b.style, { cursor: 'pointer', borderRadius: '7px',
+        font: '500 13px/1.5 system-ui,sans-serif', border: '1px solid #c5d5d7', padding: '5px 9px',
+        background: '#fff', color: '#164942', whiteSpace: 'nowrap' });
+      dock.onclick = () => {
+        narrow = !narrow;
+        panel.dataset.docked = String(narrow);
+        if (narrow) {
+          positions.delete(panel);
+          if (modal?.open) modal.close();
+          modal?.classList.add('fallback');
+          Object.assign(panel.style, { left: 'auto', right: '10px', top: '10px', bottom: 'auto', margin: '0',
+            width: 'min(550px,94vw)', maxHeight: '76vh' });
+        } else {
+          reset(panel);
+          if (modal?.showModal) { modal.classList.remove('fallback'); reset(modal); }
+          reopen();
+        }
+        dock.textContent = labels[narrow ? 3 : 2];
+        dock.focus?.({ preventScroll: true });
+      };
+      minimize.onclick = () => {
+        folded = true;
+        panel.hidden = true;
+        if (modal?.open) modal.close();
+        bar.style.display = 'flex';
+        restore.focus?.({ preventScroll: true });
+      };
+    }
+    const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(clamp) : null;
+    observer?.observe(panel);
+    observer?.observe(bar);
+    win?.addEventListener?.('resize', clamp);
+    return {
+      bind, restore: restore.onclick, suspended: () => folded || narrow,
+      clear() {
+        panel.dataset.docked = 'false';
+        reset(panel);
+        if (modal) { reset(modal); modal.classList.remove('fallback'); }
+        if (dock) dock.textContent = words()[2];
+        folded = narrow = false;
+        bar.style.display = 'none';
+      },
+      dispose() { observer?.disconnect(); win?.removeEventListener?.('resize', clamp); bar.remove(); }
+    };
+  }
+
+  let orderWindow;
   function showTrackingResult(status, caption = t(onTracker() ? 'checkCurrent' : 'checkTracking')) {
     if (amazonRestricted(document)) return window.alert(status);
     const host = document.createElement('div');
@@ -1718,10 +2240,14 @@
     Object.assign(lines.style, { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', userSelect: 'text',
       marginTop: '10px', fontVariantNumeric: 'tabular-nums' });
     renderTrackingLines(lines, status);
-    panel.append(close, title, lines);
+    const header = document.createElement('div');
+    header.append(title, close);
+    panel.append(header, lines);
+    const resultWindow = floatingPanel(panel, root, () => caption, { left: '18px', top: '72px' }, null, locale);
+    resultWindow.bind(header, title, close);
     root.append(panel);
     document.body.append(host);
-    watchBatch(() => { latestReceiverPanel = null; lines.textContent = ''; host.remove(); });
+    watchBatch(() => { resultWindow.dispose(); latestReceiverPanel = null; lines.textContent = ''; host.remove(); });
     close.focus?.({ preventScroll: true });
   }
 
@@ -1760,7 +2286,7 @@
       const payload = await previewOrders(rows, source);
       downloadRouteFile(payload, 'Amazon-Precheck-');
       dismissLatest?.();
-      showTrackingResult({ lines: [receiverWords().hint, ...receiverPreview(payload)],
+      showTrackingResult({ lines: [receiverWords().hint, ...receiverPreview(payload, rows)],
         known: receiverRules() }, t('precheck'));
     } catch {
       window.alert(t('previewError'));
@@ -1868,17 +2394,28 @@
   }
   function showPanel(rows, summary) {
     let panel = document.getElementById(PANEL_ID);
-    if (!panel) { panel = document.createElement('div'); panel.id = PANEL_ID; document.body.append(panel); }
-    Object.assign(panel.style, { position: 'fixed', top: '60px', right: '18px', width: 'min(1160px,94vw)', maxHeight: '82vh', overflow: 'auto', zIndex: 999999, background: '#fff', color: '#111', padding: '14px', border: '1px solid #aaa', borderRadius: '8px', font: '13px Arial,sans-serif' });
+    if (!panel) {
+      orderWindow?.dispose();
+      orderWindow = null;
+      panel = document.createElement('div');
+      panel.id = PANEL_ID;
+      document.body.append(panel);
+    }
+    if (!orderWindow) {
+      Object.assign(panel.style, { position: 'fixed', top: '60px', right: '18px', boxSizing: 'border-box', width: 'min(1160px,94vw)', maxHeight: '82vh', overflow: 'auto', zIndex: 999999, background: '#fff', color: '#111', padding: '14px', border: '1px solid #aaa', borderRadius: '8px', font: '13px Arial,sans-serif' });
+      orderWindow = floatingPanel(panel, document.body, () => t('title'), { right: '18px', top: '18px' }, null, locale);
+    }
     const selected = new Set(rows.map(row => row.tracking));
     const make = (tag, value) => { const e = document.createElement(tag); if (value !== undefined) e.textContent = value; return e; };
-    let query = '';
+    let query = '', platform = '', book;
     const render = () => {
       if (!panel.isConnected) { refreshPanel = null; return; }
       const search = text(query).toUpperCase();
       const visible = rows.filter(row => !search || `${row.tracking} ${row.orders.join(' ')} ${itemsSummary(row.items)} ${(row.items || []).map(i => i.name).join(' ')}`.toUpperCase().includes(search));
       const saved = loadSubmissionState();
-      const selectedRows = () => visible.filter(row => selected.has(row.tracking));
+      const rowViews = new Map();
+      const shown = () => visible.filter(row => !rowViews.get(row)?.hidden);
+      const selectedRows = () => shown().filter(row => selected.has(row.tracking));
       const withMarks = fn => {
         const marks = loadSubmissionState();
         if (!marks) return window.alert(t('marksError'));
@@ -1886,30 +2423,73 @@
       };
       const focusedFilter = !!document.activeElement && panel.querySelector('[data-role="filter"]') === document.activeElement;
       const caret = focusedFilter ? document.activeElement.selectionStart : null;
+      const guideOpen = panel.querySelector('[data-guide]')?.open;
+      const moreOpen = panel.querySelector('[data-tools]')?.open;
       panel.replaceChildren(); panel.lang = locale();
+      const style = make('style');
+      style.textContent = `
+        #${PANEL_ID} {container-type:inline-size;box-shadow:0 10px 38px #123b4933;line-height:1.5}
+        #${PANEL_ID}[hidden],#${PANEL_ID} [hidden] {display:none!important}
+        #${PANEL_ID} summary {cursor:pointer;color:#12504d;font-weight:500}
+        #${PANEL_ID} :is(input:not([type=checkbox]),button,select) {max-width:100%;border:1px solid #c5d5d7;
+          padding:5px 8px;border-radius:7px;font:inherit;background:white;color:#144b48}
+        #${PANEL_ID} :is(button,select) {cursor:pointer}
+        #${PANEL_ID} :is(button,select):disabled {opacity:.6;cursor:default}
+        #${PANEL_ID} :is(summary,button):hover {background:#edf6f5}
+        #${PANEL_ID} [data-role=filter] {flex:1 1 200px;min-width:100px}
+        #${PANEL_ID} :is(th,td) {padding:7px 4px;text-align:start;vertical-align:top}
+        #${PANEL_ID} :is(th,td):nth-child(2) {font-variant-numeric:tabular-nums;font-weight:600}
+        #${PANEL_ID} td small {display:block;line-height:1.5;margin-top:3px}
+        #${PANEL_ID} [data-guide] {padding:4px 0}
+        #${PANEL_ID} [data-tools] > div {display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:5px 0}
+        @container (max-width:1059px) {
+          #${PANEL_ID} table {display:block;min-width:0!important;width:100%}
+          #${PANEL_ID} :is(thead,tbody) {display:block}
+          #${PANEL_ID} tr:not([hidden]) {display:grid;grid-template-columns:24px minmax(0,1fr);padding:7px 0;
+            align-items:center;row-gap:4px}
+          #${PANEL_ID} th:not(:first-child):not(:nth-child(2)) {display:none}
+          #${PANEL_ID} :is(th,td) {padding:2px 0;line-height:1.5;overflow-wrap:anywhere}
+          #${PANEL_ID} td:nth-child(2) {color:#12504d;font-size:15px}
+          #${PANEL_ID} td[data-label] {grid-column:1/-1;padding-inline-start:100px;position:relative;min-height:20px}
+          #${PANEL_ID} td[data-label]::before {content:attr(data-label);position:absolute;left:0;width:92px;color:#536d70;font-size:12px}
+          #${PANEL_ID} td:nth-child(6) {min-height:35px}
+          #${PANEL_ID} td br {display:none}
+          #${PANEL_ID} td button {margin-inline-start:5px}
+          #${PANEL_ID} td small {display:inline;margin-inline-start:4px}
+          #${PANEL_ID} td:nth-child(4) small {display:block;margin-inline-start:0}
+        }`;
+      panel.append(style);
       const header = make('div'); Object.assign(header.style, { display: 'flex', gap: '10px', flexWrap: 'wrap', alignItems: 'center' });
       const languageLabel = make('label', t('language') + ' '), languages = make('select'); languages.setAttribute('aria-label', t('language'));
       for (const [value, label] of [['system', t('system')], ['zh-CN', '简体中文'], ['zh-TW', '繁體中文'], ['en', 'English']]) {
         const option = make('option', label); option.value = value; option.selected = languagePreference === value; languages.append(option);
       }
       languages.onchange = () => setLanguage(languages.value); languageLabel.append(languages);
-      const close = make('button', t('close')); close.onclick = () => { refreshPanel = null; panel.remove(); };
+      const close = make('button', t('close')); close.onclick = () => {
+        orderWindow.dispose(); orderWindow = refreshPanel = null; panel.remove();
+      };
       const refresh = make('button', t('refresh'));
       refresh.id = 'amazon-tracking-assistant-refresh';
       refresh.disabled = extractionState === 'extracting';
       refresh.onclick = () => runExtraction(true);
-      header.append(make('strong', `${t('title')} ${SCRIPT_VERSION}`), languageLabel, refresh);
+      header.append(make('strong', `${t('title')} ${SCRIPT_VERSION}`));
+      const extra = make('details'), extraButtons = make('div');
+      extra.dataset.tools = '';
+      extra.open = !!moreOpen;
+      extra.append(make('summary', t('more')), extraButtons);
+      extraButtons.append(languageLabel, refresh);
       if (summary.previous) {
         const previous = make('button', t('previous'));
         previous.onclick = async () => {
           if (summary.previous.key !== await amazonScope(amazonLinks())) return;
           showPanel(summary.previous.rows, { ...summary.previous.summary, reused: true });
         };
-        header.append(previous);
+        extraButtons.append(previous);
       }
       header.append(close); panel.append(header);
-      panel.append(make('p', t('overview', { total: summary.candidateLinks, visited: summary.visited, count: rows.length, errors: summary.errors.length })));
-      if (summary.at) panel.append(make('p', t(summary.reused ? 'reused' : 'captured', {
+      orderWindow.bind(header, header.querySelector('strong'), close);
+      panel.append(make('div', t('overview', { total: summary.candidateLinks, visited: summary.visited, count: rows.length, errors: summary.errors.length })));
+      if (summary.at) panel.append(make('small', t(summary.reused ? 'reused' : 'captured', {
         time: new Date(summary.at).toLocaleTimeString(locale(), { hour12: false })
       })));
       if (summary.stopped) {
@@ -1918,8 +2498,12 @@
         panel.append(stop);
       }
       const labels = MESSAGES[locale()].trackingLabels;
-      panel.append(make('small', labels.receipt + ' · ' + receiverWords().hint));
-      const warning = make('p', t('warning')); warning.style.color = '#8a4b00'; panel.append(warning, make('p', t('groupingHelp')), make('p', t('amountHelp')));
+      const guide = make('details');
+      guide.dataset.guide = '';
+      guide.open = !!guideOpen;
+      const warning = make('p', t('warning')); warning.style.color = '#8a4b00';
+      guide.append(make('summary', t('guide')), make('small', labels.receipt + ' · ' + receiverWords().hint),
+        warning, make('p', t('groupingHelp')), make('p', t('amountHelp')));
       const controls = make('div'); Object.assign(controls.style, { display: 'flex', gap: '8px', flexWrap: 'wrap', marginBottom: '8px' });
       const filter = make('input'); filter.dataset.role = 'filter'; filter.placeholder = t('filter'); filter.setAttribute('aria-label', t('filter')); filter.value = query;
       filter.oninput = event => {
@@ -1953,22 +2537,45 @@
         `${t('diagMissing')}: ${summary.missingTrackingField}`, `${t('diagErrors')}: ${summary.errors.length}`, t('diagPolicy'),
         'Item structure (no names, URLs, order IDs or tracking numbers):', JSON.stringify(summary.diagnostics)
       ].join('\n'));
-      controls.append(filter, copyNumbers, copyTable, exportCsv, routing, diagnostic); panel.append(controls, feedback);
+      controls.style.marginTop = '9px';
+      extraButtons.append(copyTable, exportCsv, diagnostic);
+      controls.append(filter, copyNumbers, routing);
+      panel.append(controls, feedback);
       const table = make('table'); Object.assign(table.style, { width: '100%', minWidth: '1060px', borderCollapse: 'collapse', textAlign: 'left' });
       const head = make('thead'), headRow = make('tr'), all = make('input'); all.type = 'checkbox'; all.setAttribute('aria-label', t('selectAll'));
-      all.checked = visible.length > 0 && visible.every(row => selected.has(row.tracking));
-      all.indeterminate = visible.some(row => selected.has(row.tracking)) && !all.checked;
-      all.onchange = () => { visible.forEach(row => all.checked ? selected.add(row.tracking) : selected.delete(row.tracking)); render(); };
+      const updateSelected = () => {
+        const current = shown();
+        all.checked = current.length > 0 && current.every(row => selected.has(row.tracking));
+        all.indeterminate = current.some(row => selected.has(row.tracking)) && !all.checked;
+      };
+      all.onchange = () => {
+        for (const row of shown()) {
+          if (all.checked) selected.add(row.tracking);
+          else selected.delete(row.tracking);
+          rowViews.get(row).querySelector('input').checked = all.checked;
+        }
+        updateSelected();
+      };
       const allCell = make('th'); allCell.append(all); headRow.append(allCell);
       ['tracking', 'receiver', 'orders', 'items', 'amount', 'orderState', 'submission'].forEach(key =>
         headRow.append(make('th', key === 'receiver' ? receiverWords().title : t(key))));
       head.append(headRow); table.append(head);
       const byOrder = receiverIndex(rows), known = receiverRules();
+      const actions = parcelTools(controls, known, {
+        selected: number => selected.has(number), filter: platform,
+        changed(value) { platform = value; copyNumbers.hidden = !!value; updateSelected(); },
+      });
+      const options = make('div');
+      Object.assign(options.style, { display: 'flex', gap: '6px 15px', alignItems: 'baseline', flexWrap: 'wrap' });
+      if (book?.open) options.append(book);
+      else book = amazonBookSection(options);
+      options.append(guide, extra);
+      panel.append(options);
       const body = make('tbody');
       for (const row of visible) {
         const tr = make('tr'); tr.style.borderTop = '1px solid #ddd';
         const checkbox = make('input'); checkbox.type = 'checkbox'; checkbox.checked = selected.has(row.tracking); checkbox.setAttribute('aria-label', t('selectRow', { tracking: row.tracking }));
-        checkbox.onchange = () => { checkbox.checked ? selected.add(row.tracking) : selected.delete(row.tracking); render(); };
+        checkbox.onchange = () => { checkbox.checked ? selected.add(row.tracking) : selected.delete(row.tracking); updateSelected(); };
         const choice = make('td'); choice.append(checkbox);
         const itemsCell = make('td', itemsSummary(row.items, 4));
         if (row.items?.length) {
@@ -1983,16 +2590,25 @@
         progress.style.display = 'block';
         orderCell.append(progress);
         const recipient = make('td');
-        recipient.append(receiverBadge(receiverForRow(row, byOrder), known));
+        rowViews.set(row, tr);
+        actions.add(tr, recipient, { ...row, destination: receiverForRow(row, byOrder) });
         tr.append(choice, make('td', row.tracking), recipient, orderCell, itemsCell, make('td', row.state === '已确认' ? money(row.amount) : t('unknown')));
         const confidence = make('td', stateLabel(row.orderConfidence)); if (row.orderConfidence === '待复核') confidence.style.color = '#8a4b00'; tr.append(confidence);
         const status = submissionCode(saved, row.tracking), statusCell = make('td'); statusCell.append(make('span', stateLabel(status)), make('br'));
         const mark = make('button', t(status === 'submitted' ? 'markPending' : 'markSubmitted'));
         mark.disabled = !saved || !!row.associationHold;
         mark.onclick = () => { toggleSubmission(row.tracking, status); render(); };
-        statusCell.append(mark); tr.append(statusCell); body.append(tr);
+        statusCell.append(mark); tr.append(statusCell);
+        for (let column = 2; column < tr.children.length; column++)
+          tr.children[column].dataset.label = headRow.children[column].textContent;
+        body.append(tr);
       }
-      table.append(body); panel.append(table);
+      table.append(body);
+      const scroller = make('div');
+      scroller.style.overflowX = 'auto';
+      scroller.append(table);
+      panel.append(scroller);
+      actions.applyFilter();
       if (summary.errors.length) { const details = make('details'); details.append(make('summary', t('errors', { count: summary.errors.length }))); summary.errors.forEach(error => details.append(make('div', error))); panel.append(details); }
       if (focusedFilter) { filter.focus(); if (caret !== null) filter.setSelectionRange(caret, caret); }
     };
@@ -2030,7 +2646,8 @@
       document.body.append(button);
       mounted = true;
     }
-    add('', () => runExtraction(), { right: '18px', background: '#1768ac', color: '#fff' });
+    add('', () => document.getElementById(PANEL_ID)?.hidden && orderWindow?.suspended()
+      ? orderWindow.restore() : runExtraction(), { right: '18px', background: '#1768ac', color: '#fff' });
     if (/\/(?:order-history|your-orders)(?:\/?$|\/orders(?:\/|$))/i.test(location.pathname)) {
       add('-precheck', checkRecent, { left: '18px' });
       add('-latest', checkTracking, { left: '18px', bottom: '74px' });
@@ -2056,7 +2673,8 @@
     previewCache.delete(document);
     trackingChecks.delete(document);
     amazonPageRevision++;
-    refreshPanel = null;
+    orderWindow?.dispose();
+    orderWindow = refreshPanel = null;
     document.getElementById(PANEL_ID)?.remove();
   });
   addButton();

@@ -98,11 +98,12 @@ function fixture(rows = orders, initial = {}) {
     say: msg => data.messages.push(msg), load: () => structuredClone(data.db),
     commit(snapshot) { data.writes++; data.db = structuredClone(snapshot); },
   };
-  vm.runInNewContext(core + 'globalThis.api = {syncModTable, syncPrices, stopModRead};})();', scope);
+  vm.runInNewContext(core + 'globalThis.api = {syncModTable, syncPrices, stopModRead, currentWarehouses};})();', scope);
   data.document = document;
   data.location = scope.location;
   data.stop = scope.api.stopModRead;
   data.read = (refresh = false, kind = 'orders') => scope.api.syncModTable(kind, refresh);
+  data.warehouses = () => Array.from(scope.api.currentWarehouses());
   data.prices = (refresh = false, month = '2026-10') => scope.api.syncPrices(month, refresh);
   return data;
 }
@@ -166,6 +167,131 @@ test('L04 同一同步器适配仓库与收货，不修改旧导出字段或时�
     assert.deepEqual(Object.keys(saved).sort(), [kind, kind + 'At']);
     assert.equal(f.requests, 0);
   }
+});
+
+test('Locations 支持常用列名、完整分页与已有单元前缀，不把不完整表格覆盖到快照', async () => {
+  const row = { ID: '1', 'Address Line 1': '123 Test Road', 'Address 2': '', 'Apt / Suite': 'Suite C-5',
+    City: 'Sample', State: 'Delaware', 'ZIP Code': '19701-0001', Country: 'United States' };
+  const f = fixture([row, { ...row, ID: '2', 'Apt / Suite': 'Unit C6' }]);
+  f.location.pathname = '/p/it@deals/_fast/11/';
+  await f.read(false, 'locations');
+  assert.deepEqual(f.db.locations, [
+    { id: '1', key: '123 TEST RD UNIT C5 SAMPLE DE 19701' },
+    { id: '2', key: '123 TEST RD UNIT C6 SAMPLE DE 19701' },
+  ]);
+  const old = structuredClone(f.db);
+  const partial = fixture([{ Address: '123 Test Road', Suite: 'C6', City: 'Sample', State: 'DE', ZIP: '19701' }], old);
+  partial.location.pathname = '/p/it@locations/';
+  assert.deepEqual(partial.warehouses(), ['123 TEST RD UNIT C6 SAMPLE DE 19701']);
+  await assert.rejects(partial.read(false, 'locations'), /Locations/);
+  assert.deepEqual(partial.db, old);
+  assert.equal(partial.writes, 0);
+  assert.equal(partial.requests, 0);
+  partial.rows[0].ZIP = '';
+  assert.deepEqual(partial.warehouses(), []);
+});
+
+test('Locations 无分页只读取可见候选，跳过单元歧义、非美国和登录受限页面', () => {
+  const row = { ADDRESS: '123 Test Rd', CITY: 'Sample', STATE: 'DE', ZIP: '19701' };
+  for (const [patch, expected] of [[{}, 1], [{ COUNTRY: '', ADDRESS2: 'n/a', APT: 'N/A' }, 1], [{ COUNTRY: 'United Kingdom' }, 0],
+    [{ 'Building / Unit': 'A' }, 0], [{ 'Address 1': '321 Sample Ave' }, 0]]) {
+    const f = fixture([{ ...row, ...patch }]);
+    const read = f.document.querySelectorAll;
+    f.document.querySelectorAll = selector => selector === 'table' ? read(selector) : [];
+    f.location.pathname = '/p/it@deals/';
+    assert.equal(f.warehouses().length, expected);
+    f.location.pathname = '/p/login/';
+    assert.throws(f.warehouses, /登录/);
+    assert.equal(f.writes, 0);
+    assert.equal(f.requests, 0);
+  }
+});
+
+const dealPath = '/p/it@deals/_fast/130/_version/demo';
+const shipRows = [
+  '111 Example Circle, Sample Town DE 19701',
+  '123 Test Rd, Unit C50, Sample DE 19701',
+  '123 Test Rd, Unit C51, Sample DE 19701',
+];
+const normalizedRows = [
+  '111 EXAMPLE CIR SAMPLE TOWN DE 19701',
+  '123 TEST RD UNIT C50 SAMPLE DE 19701',
+  '123 TEST RD UNIT C51 SAMPLE DE 19701',
+];
+const shipping = rows => '<div><b>SHIP TO ADDRESS:</b>' + rows.map((addr, i) =>
+  i === 2 ? '<div>' + addr + '</div>' :
+    '<div class="nopadding ng-scope"><button aria-label="clipboard">content_copy</button>' +
+      '<a class="pf-link pf-nocolor">' + addr + '</a></div>').join('') + '</div>';
+const card = (block, delivery = 'DROP OFF, SHIP DIRECT') =>
+  '<div class="pf-deal-card"><md-card class="pf-deal-surface"><md-card-content>' +
+  (delivery ? '<div><b>DELIVERY OPTIONS:</b> ' + delivery + '</div>' : '') + block +
+  '</md-card-content></md-card></div>';
+function dealDOM(body) {
+  const { document } = parseHTML('<html><body>' + body + '</body></html>');
+  const initial = { locations: [{ id: '7', key: normalizedRows[0] }] };
+  const env = {
+    document, location: { pathname: dealPath }, saved: structuredClone(initial), writes: 0,
+    load: () => structuredClone(env.saved),
+    commit: value => { env.saved = structuredClone(value); env.writes++; },
+    say() {}, getComputedStyle: node => ({ visibility: 'visible', ...node.style }),
+    fetch() { assert.fail('不应请求任何新页面'); },
+  };
+  for (const node of document.querySelectorAll('table, button, tr')) Object.defineProperty(node, 'offsetWidth', { value: 100 });
+  for (const table of document.querySelectorAll('table')) {
+    Object.defineProperty(table, 'rows', { value: [...table.querySelectorAll('tr')] });
+    for (const row of table.rows) Object.defineProperty(row, 'cells', { value: [...row.children] });
+  }
+  vm.runInNewContext(core + 'globalThis.api = { currentWarehouses, syncModTable };})();', env);
+  env.read = () => [...env.api.currentWarehouses()];
+  env.sync = () => env.api.syncModTable('locations', false);
+  return env;
+}
+
+test('MOD 同路径的活动 Deal 卡片和 Locations 表按当前标签读取，去重保留单元，点击才同步完整表格', async () => {
+  const cards = Array.from({ length: 30 }, (_, n) =>
+    card(shipping(n % 2 ? shipRows.map(address => address.toLowerCase()) : shipRows),
+      n < 28 ? 'DROP OFF, SHIP DIRECT' : '')).join('');
+  const row = cells => '<tr>' + cells.map(s => '<td>' + s + '</td>').join('') + '</tr>';
+  const table = '<table>' + row(['', '', 'ID', 'NAME', 'ADDRESS', 'ADDRESS2', 'APT', 'CITY', 'STATE', 'ZIP', 'COUNTRY']) +
+    ['111 Example Circle', '123 Test Rd, Unit C50', '123 Test Rd, Unit C51'].map((street, i) =>
+      row(['', '', String(7 + i), 'Private', street, 'N/A', 'N/A', i ? 'Sample' : 'Sample Town', 'DE', '19701',
+        'United States of America'])).join('') + '</table><div>1 - 3 of 3<button aria-label="Next"></button></div>';
+  const data = dealDOM('<md-tab-content class="md-active">' + cards + '</md-tab-content>' +
+    '<md-tab-content>' + table + '</md-tab-content>');
+  assert.deepEqual(data.read(), normalizedRows);
+  await assert.rejects(data.sync(), /Locations/);
+  assert.equal(data.writes, 0);
+  const [deals, locations] = data.document.querySelectorAll('md-tab-content');
+  deals.classList.remove('md-active');
+  locations.classList.add('md-active');
+  assert.deepEqual(data.read(), normalizedRows);
+  assert.equal(data.writes, 0);
+  await data.sync();
+  assert.equal(data.writes, 1);
+  assert.deepEqual(data.saved.locations, normalizedRows.map((key, i) => ({ id: String(7 + i), key })));
+  assert.doesNotMatch(JSON.stringify(data.saved), /Private|SHIP DIRECT|content_copy/);
+});
+
+test('只读取当前卡片唯一 SHIP TO ADDRESS 下的完整地址，不限配送方式，禁止拼接其他卡片', () => {
+  const other = '555 Other Road, Sample DE 19701';
+  const data = dealDOM('<md-tab-content class="md-active">' +
+    card(shipping([shipRows[0]]) + '<div>' + other + '</div>', '') +
+    card(shipping([shipRows[1]]), 'SHIP DIRECT') +
+    card(shipping([shipRows[2]]), 'DROP OFF') +
+    card(shipping([other]) + shipping([shipRows[2]])) +
+    card(shipping(['666 Split Rd'])) + card(shipping(['Sample DE 19701'])) +
+    card('<div><b>BILLING ADDRESS:</b><div>' + other + '</div></div>') +
+    card('<div><b>SHIP TO ADDRESS:</b><div><a>' + other + '</a><a>' + shipRows[2] + '</a></div></div>') +
+    '<div hidden>' + card(shipping([other])) + '</div>' +
+    '<div aria-hidden="true">' + card(shipping([other])) + '</div>' +
+    '</md-tab-content><md-tab-content>' + card(shipping([other])) + '</md-tab-content>' + card(shipping([other])));
+  assert.deepEqual(data.read(), normalizedRows);
+  assert.equal(data.writes, 0);
+  data.document.title = 'Security Check';
+  assert.throws(data.read, /人工验证/);
+  data.document.title = 'Deals';
+  data.location.pathname = '/p/login/';
+  assert.throws(data.read, /登录/);
 });
 
 test('L05 翻页时遇登录、人工验证、受限、切到后台或手动停止，立即保护旧记录', async () => {
@@ -320,6 +446,12 @@ function panel() {
   const scope = {
     document, location: { ...f.location, hostname: 'www.maxoutdeals.com' },
     setTimeout: fn => fn(), getComputedStyle: () => ({ visibility: 'visible' }),
+    MutationObserver: class {
+      constructor(callback) { this.callback = callback; }
+      observe(target, options) {
+        if (target === document.documentElement && options.subtree) f.redraw = this.callback;
+      }
+    },
     GM_getValue: (key, fallback) => key === 'mod-offline-v1' ? structuredClone(f.db) : fallback,
     GM_setValue: (key, value) => {
       assert.equal(key, 'mod-offline-v1');
@@ -328,8 +460,9 @@ function panel() {
     },
   };
   vm.runInNewContext(source, scope);
-  const button = label => [...root.querySelectorAll('button')].find(b => b.textContent === label);
-  return { f, document, root, button, press: label => button(label).onclick() };
+  const button = label => [...root.querySelectorAll('button'), ...document.querySelectorAll('button[slot="launcher"]')]
+    .find(b => b.textContent === label);
+  return { f, document, root, button, location: scope.location, press: label => button(label).onclick({ isTrusted: true }) };
 }
 
 test('包裹助手在 MOD 站保留收货对账入口，允许继续核对站内表格', async () => {
@@ -342,6 +475,54 @@ test('包裹助手在 MOD 站保留收货对账入口，允许继续核对站内
   assert.ok(button('同步收货'));
   assert.equal(f.writes, 0);
   assert.deepEqual(f.clicks, []);
+});
+
+test('MOD 入口可从页面找到，SPA 重绘恢复同一窗口、输入与最小化状态，登录页不展示', async () => {
+  const { f, document, root, button, location, press } = panel();
+  const open = document.querySelector('button[slot="launcher"]'), host = open.parentElement;
+  assert.equal(open.textContent, 'MOD 对账');
+  assert.equal(host.shadowRoot, null);
+  assert.equal(document.querySelector('section'), null);
+  assert.ok(f.redraw);
+  const redraw = () => f.redraw([{ target: document.body, removedNodes: [host] }]);
+  host.remove();
+  location.pathname = dealPath;
+  redraw();
+  assert.equal(open.isConnected, true);
+  assert.equal(document.querySelectorAll('button[slot="launcher"]').length, 1);
+  open.remove();
+  redraw();
+  assert.equal(button('MOD 对账'), open);
+  await press('MOD 对账');
+  await press('从 Deal / Locations 选仓库');
+  const input = root.querySelector('textarea');
+  input.value = shipRows[0];
+  await press('识别地址');
+  const candidate = input.parentElement.querySelector('label input[type=checkbox]');
+  assert.equal(candidate.checked, true);
+  await press('最小化');
+  host.remove();
+  redraw();
+  assert.ok(open.hidden);
+  assert.ok(root.querySelector('section').hidden);
+  await press('还原 · MaxOutDeals · 收货对账');
+  assert.equal(root.querySelector('textarea').value, shipRows[0]);
+  assert.equal(candidate.checked, true);
+  assert.equal(root.querySelector('section').hidden, false);
+  await press('靠边');
+  redraw();
+  assert.equal(root.querySelector('section').dataset.docked, 'true');
+  await press('展开');
+  location.pathname = '/p/login/';
+  redraw();
+  assert.ok(open.hidden && root.querySelector('section').hidden);
+  await press('MOD 对账');
+  assert.ok(root.querySelector('section').hidden);
+  location.pathname = dealPath;
+  redraw();
+  assert.equal(open.hidden, false);
+  assert.deepEqual(f.clicks, []);
+  assert.equal(f.writes, 0);
 });
 
 test('MOD 收货行待拆分时面板不能将相关号提示为未见报单或收货', async () => {
